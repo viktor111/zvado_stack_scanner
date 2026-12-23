@@ -25,15 +25,21 @@ something else.
 
 ## Install
 
-From a checkout:
-
 ```
-cargo install --path .
+cargo install zvado_stack_scanner
 ```
 
 The crate is called `zvado_stack_scanner`; the command it installs is `zss`.
 Building needs a C compiler, because the cryptography library (aws-lc) is
 compiled from source.
+
+To build from a checkout instead:
+
+```
+git clone https://github.com/viktor111/zvado_stack_scanner
+cd zvado_stack_scanner
+cargo install --path .
+```
 
 ## Usage
 
