@@ -7,6 +7,7 @@ mod fetch;
 mod guard;
 mod output;
 mod page;
+mod probe;
 mod rules;
 mod scan;
 mod snapshot;
@@ -46,9 +47,9 @@ const MAX_QUOTED_TARGET: usize = 80;
 ///
 /// Only what a browser would load is requested: the page, and the scripts
 /// it names. --follow-apis adds the front page of each API host that the
-/// site's code calls. Everything is inferred from what the servers send
-/// back, so a result is an informed guess, and a site can hide or fake what
-/// it runs on.
+/// site's code calls, and --deep a few pages that are not there. Everything
+/// is inferred from what the servers send back, so a result is an informed
+/// guess, and a site can hide or fake what it runs on.
 ///
 /// Exits with 0 when every target was scanned, 1 when any could not be, and
 /// 2 on a usage error.
@@ -64,7 +65,7 @@ struct Cli {
     file: Option<PathBuf>,
 
     /// Seconds allowed per attempt for a target: its redirects, its page,
-    /// the page's scripts, and the hosts followed from it
+    /// the page's scripts, and whatever else is asked of it
     #[arg(short, long, default_value_t = 10, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 
@@ -105,6 +106,12 @@ struct Cli {
     /// Most API hosts followed from one site
     #[arg(long, default_value_t = 3, value_name = "N", requires = "follow_apis", value_parser = clap::value_parser!(u64).range(1..))]
     follow_limit: u64,
+
+    /// Also ask the site for pages that are not there, next to its page and
+    /// under the paths its API answers at, to see how the server refuses.
+    /// A framework shows in its error page when it shows nowhere else
+    #[arg(long, conflicts_with = "replay")]
+    deep: bool,
 
     /// What to send as the User-Agent header
     #[arg(short = 'A', long, value_name = "STRING", default_value = concat!("zss/", env!("CARGO_PKG_VERSION")))]
@@ -274,6 +281,7 @@ fn scanner(cli: &Cli, rules: Arc<Rules>) -> Result<Arc<Scanner>> {
         follow_apis: cli
             .follow_apis
             .then(|| usize::try_from(cli.follow_limit).unwrap_or(usize::MAX)),
+        deep: cli.deep,
     })
     .context("cannot set up the HTTP client (is --user-agent printable text?)")?;
     Ok(Arc::new(Scanner::new(
@@ -431,6 +439,17 @@ mod tests {
         // A replay requests nothing: it shows what was followed when the
         // snapshot was taken.
         assert!(parse(&["--replay", "kept", "--follow-apis"]).is_err());
+    }
+
+    #[test]
+    fn missing_pages_are_asked_for_only_when_asked() {
+        assert!(!parse(&["site.test"]).unwrap().deep);
+        assert!(parse(&["site.test", "--deep"]).unwrap().deep);
+
+        let cli = parse(&["site.test", "--deep", "--follow-apis", "--no-scripts"]).unwrap();
+        assert!(cli.deep && cli.follow_apis && cli.no_scripts);
+        // A replay requests nothing.
+        assert!(parse(&["--replay", "kept", "--deep"]).is_err());
     }
 
     #[test]

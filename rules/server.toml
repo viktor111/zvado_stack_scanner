@@ -6,6 +6,9 @@ name = "nginx"
 category = "server"
 signals = [
   { where = "header", name = "server", pattern = '^nginx(?:/(?<version>\d+\.\d+\.\d+))?', weight = 0.99 },
+  # The line under its error pages, with the version unless that was
+  # turned off.
+  { where = "error-page", pattern = '<hr><center>nginx(?:/(?<version>\d+\.\d+\.\d+))?</center>', weight = 0.95 },
 ]
 
 [[tech]]
@@ -14,6 +17,7 @@ category = "server"
 implies = ["nginx"]
 signals = [
   { where = "header", name = "server", pattern = '^openresty(?:/(?<version>\d+\.\d+\.\d+(?:\.\d+)?))?', weight = 0.99 },
+  { where = "error-page", pattern = '<hr><center>openresty(?:/(?<version>\d+\.\d+\.\d+(?:\.\d+)?))?</center>', weight = 0.95 },
 ]
 
 [[tech]]
@@ -22,6 +26,10 @@ category = "server"
 signals = [
   # Not "Apache-Coyote", which is Tomcat.
   { where = "header", name = "server", pattern = '^Apache(?:/(?<version>\d+\.\d+\.\d+))?(?:\s|$)', weight = 0.99 },
+  # The signature under its error pages, and the wording of the page
+  # when the signature is turned off.
+  { where = "error-page", pattern = '<address>Apache(?:/(?<version>\d+\.\d+\.\d+))?[^<]* Server at [^<]+ Port \d+</address>', weight = 0.95 },
+  { where = "error-page", pattern = '<p>The requested URL (?:\S+ )?was not found on this server\.</p>', weight = 0.6 },
 ]
 
 [[tech]]
@@ -30,6 +38,8 @@ category = "server"
 implies = ["Java"]
 signals = [
   { where = "header", name = "server", pattern = '^Apache-Coyote|^Apache Tomcat', weight = 0.95 },
+  { where = "error-page", pattern = '<h3>Apache Tomcat/(?<version>\d+\.\d+\.\d+)[^<]*</h3>', weight = 0.99 },
+  { where = "error-page", pattern = '<h1>HTTP Status \d{3} [–-] [^<]+</h1>', weight = 0.85 },
 ]
 
 [[tech]]
@@ -38,6 +48,7 @@ category = "server"
 implies = ["Java"]
 signals = [
   { where = "header", name = "server", pattern = '^Jetty(?:\((?<version>\d+\.\d+\.\d+))?', weight = 0.99 },
+  { where = "error-page", pattern = 'Powered by Jetty:// ?(?<version>\d+\.\d+\.\d+)', weight = 0.99 },
 ]
 
 [[tech]]
@@ -45,6 +56,8 @@ name = "IIS"
 category = "server"
 signals = [
   { where = "header", name = "server", pattern = '^Microsoft-IIS(?:/(?<version>\d+\.\d+))?', weight = 0.99 },
+  { where = "error-page", pattern = 'IIS (?<version>\d+\.\d+) Detailed Error', weight = 0.99 },
+  { where = "error-page", pattern = '<h2>\d{3} - File or directory not found\.</h2>', weight = 0.9 },
 ]
 
 [[tech]]
@@ -68,6 +81,7 @@ category = "server"
 signals = [
   { where = "header", name = "server", pattern = '^LiteSpeed', weight = 0.99 },
   { where = "header", name = "x-litespeed-cache", weight = 0.95 },
+  { where = "error-page", pattern = 'Proudly powered by\s+(?:<a [^>]*>)?LiteSpeed Web Server', weight = 0.95 },
 ]
 
 [[tech]]
@@ -100,4 +114,17 @@ category = "server"
 signals = [
   { where = "header", name = "x-varnish", weight = 0.95 },
   { where = "header", name = "via", pattern = '\bvarnish\b', weight = 0.9 },
+  { where = "error-page", pattern = '<h3>Guru Meditation:</h3>', weight = 0.9 },
+]
+
+[[tech]]
+name = "Kong"
+category = "server"
+signals = [
+  { where = "header", name = "via", pattern = '\bkong/(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+  { where = "header", name = "server", pattern = '^kong/(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+  { where = "header", name = "x-kong-response-latency", weight = 0.95 },
+  { where = "header", name = "x-kong-upstream-latency", weight = 0.95 },
+  # What it answers for a path that leads to none of its services.
+  { where = "error-page", pattern = '"message":\s*"no Route matched with those values"', weight = 0.95 },
 ]

@@ -8,6 +8,8 @@ signals = [
   { where = "header", name = "x-vercel-id", weight = 0.99 },
   { where = "header", name = "x-vercel-cache", weight = 0.99 },
   { where = "header", name = "server", pattern = '^Vercel$', weight = 0.99 },
+  # The whole of what it answers where a deployment has nothing.
+  { where = "error-page", pattern = '^The page could not be found\s+NOT_FOUND', weight = 0.9 },
 ]
 
 [[tech]]
@@ -16,6 +18,7 @@ category = "hosting"
 signals = [
   { where = "header", name = "x-nf-request-id", weight = 0.99 },
   { where = "header", name = "server", pattern = '^Netlify', weight = 0.99 },
+  { where = "error-page", pattern = '''Looks like you(?:'|&#39;|&apos;|’)ve followed a broken link or entered a URL that doesn(?:'|&#39;|&apos;|’)t exist on this site''', weight = 0.9 },
 ]
 
 [[tech]]
@@ -24,6 +27,7 @@ category = "hosting"
 signals = [
   # In this spelling. github.com itself answers as "github.com".
   { where = "header", name = "server", pattern = '(?-i)^GitHub\.com$', weight = 0.95 },
+  { where = "error-page", pattern = '<title>(?:Page|Site) not found &middot; GitHub Pages</title>', weight = 0.95 },
 ]
 
 [[tech]]
@@ -49,6 +53,11 @@ signals = [
   # Amazon issues these for use on its own services, with few
   # exceptions.
   { where = "certificate-issuer", pattern = '\bO=Amazon\b', weight = 0.8 },
+  # What API Gateway answers for a path it has no route for, then S3's
+  # errors: as XML, and as the page of a bucket that serves a website.
+  { where = "error-page", pattern = '^\s*\{"message":\s*"Missing Authentication Token"\}\s*$', weight = 0.9 },
+  { where = "error-page", pattern = '<Error><Code>\w+</Code><Message>[^<]*</Message>(?:<\w+>[^<]*</\w+>)*<RequestId>[^<]+</RequestId><HostId>[^<]+</HostId></Error>', weight = 0.7 },
+  { where = "error-page", pattern = '<li>Code: \w+</li>\s*<li>Message: [^<]*</li>(?:\s*<li>[^<]*</li>)*?\s*<li>RequestId: ', weight = 0.8 },
 ]
 
 [[tech]]
@@ -58,6 +67,8 @@ signals = [
   { where = "header", name = "server", pattern = '^Google Frontend$', weight = 0.9 },
   { where = "header", name = "x-cloud-trace-context", weight = 0.9 },
   { where = "header", name = "via", pattern = '^1\.1 google$', weight = 0.9 },
+  # Google's own page for what is not there, on whatever it hosts.
+  { where = "error-page", pattern = '<title>Error \d{3} \([^)]+\)!!1</title>', weight = 0.6 },
 ]
 
 [[tech]]
@@ -67,6 +78,7 @@ signals = [
   { where = "header", name = "via", pattern = '\bvegur\b|\bheroku-router\b', weight = 0.95 },
   { where = "header", name = "report-to", pattern = 'heroku-nel', weight = 0.95 },
   { where = "header", name = "nel", pattern = 'heroku-nel', weight = 0.95 },
+  { where = "error-page", pattern = 'herokucdn\.com/error-pages/', weight = 0.95 },
 ]
 
 [[tech]]

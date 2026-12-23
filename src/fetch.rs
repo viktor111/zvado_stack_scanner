@@ -17,7 +17,8 @@ use crate::apis;
 use crate::cert::CertInfo;
 use crate::guard::{self, PublicOnly};
 use crate::page::Page;
-use crate::snapshot::{Apis, Followed, Hop, Outcome, Script, ScriptCount, Snapshot};
+use crate::probe::{self, Place};
+use crate::snapshot::{Apis, Followed, Hop, Outcome, Probe, Script, ScriptCount, Snapshot};
 use crate::target::Target;
 
 /// Most redirects followed on the way to a page.
@@ -41,16 +42,18 @@ const SCRIPT_CONCURRENCY: usize = 6;
 /// Most redirects followed on the way to a script.
 const MAX_SCRIPT_REDIRECTS: usize = 3;
 
-/// Most that is read of what an API host answers, in bytes. What identifies
-/// its server is in the headers and at the start of an error page.
-const MAX_API_BODY: usize = 256 * 1024;
+/// Most that is read of an answer that is not the page, in bytes: what an
+/// API host sends, and what comes back for a page that is not there. What
+/// identifies a server is in the headers and in a short error page.
+const MAX_SIDE_BODY: usize = 256 * 1024;
 
 /// API hosts of one site visited at the same time.
 const API_CONCURRENCY: usize = 6;
 
 pub struct Options {
     /// Budget for one attempt at a target: every redirect, the page, the
-    /// page's scripts, and the hosts that are followed from it.
+    /// page's scripts, the hosts that are followed from it, and the pages
+    /// that are not there.
     pub timeout: Duration,
     pub user_agent: String,
     /// Visit servers whose certificate cannot be verified as well.
@@ -62,6 +65,8 @@ pub struct Options {
     /// Visit the API hosts on a site that its code names, at most this many
     /// of them, to see what answers there.
     pub follow_apis: Option<usize>,
+    /// Ask for pages that are not there, to see how the server refuses.
+    pub deep: bool,
 }
 
 /// Why a target could not be visited.
@@ -83,6 +88,7 @@ pub struct Fetcher {
     timeout: Duration,
     scripts: bool,
     follow_apis: Option<usize>,
+    deep: bool,
 }
 
 /// How one target is visited.
@@ -115,12 +121,13 @@ impl Fetcher {
             timeout: options.timeout,
             scripts: options.scripts,
             follow_apis: options.follow_apis,
+            deep: options.deep,
         })
     }
 
     /// Requests the target's page, following redirects, then the scripts the
-    /// page loads, and then the API hosts that the page and its scripts
-    /// name, as far as each was asked for.
+    /// page loads, and then the API hosts that the page and its scripts name
+    /// and the pages that are not there, as far as each was asked for.
     pub async fn fetch(&self, target: &Target) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + self.timeout;
         // A target on a private address is the user's own choice, and so is
@@ -162,9 +169,27 @@ impl Fetcher {
             snapshot.scripts = scripts;
             snapshot.script_count = Some(count);
         }
-        if let Some(limit) = self.follow_apis {
-            snapshot.apis = Some(follow_apis(&visit, &snapshot, limit).await);
-        }
+        // Both go by what the page and its scripts say, and neither waits
+        // for the other.
+        let (apis, probes) = tokio::join!(
+            async {
+                match self.follow_apis {
+                    Some(limit) => Some(follow_apis(&visit, &snapshot, limit, self.deep).await),
+                    None => None,
+                }
+            },
+            async {
+                match (self.deep, Url::parse(&snapshot.page().url)) {
+                    (true, Ok(page_url)) => {
+                        let places = probe::places(&page_url, &snapshot.body, &snapshot.scripts);
+                        Some(ask_all(&visit, places).await)
+                    }
+                    _ => None,
+                }
+            },
+        );
+        snapshot.apis = apis;
+        snapshot.probes = probes;
         Ok(snapshot)
     }
 }
@@ -258,7 +283,32 @@ async fn load(
         scripts: Vec::new(),
         script_count: None,
         apis: None,
+        probes: None,
     })
+}
+
+/// Asks for each of `places`, one after the other: a handful of requests
+/// for what is not there, arriving all at once, is what a site's limits on
+/// how often it may be asked are set against.
+///
+/// A redirect is followed only within the host, as for an API host: a site
+/// that sends whoever asks for a missing page to another host has said all
+/// it will about that page.
+async fn ask_all(visit: &Visit, places: Vec<Place>) -> Vec<Probe> {
+    let mut asked = Vec::with_capacity(places.len());
+    for place in places {
+        let answer = load(visit, place.url.clone(), MAX_SIDE_BODY, Redirects::SameHost).await;
+        asked.push(Probe {
+            url: place.url.to_string(),
+            under: place.under,
+            named_in: place.named_in,
+            outcome: match answer {
+                Ok(answer) => Outcome::Answered(Box::new(answer)),
+                Err(failure) => Outcome::Failed(failure.message),
+            },
+        });
+    }
+    asked
 }
 
 /// Visits the API hosts that the site's code names: the front page of each,
@@ -267,7 +317,11 @@ async fn load(
 /// Many an API host has nothing at its front page but a redirect to the
 /// site or to its documentation. What runs there is not what runs the API,
 /// so such a redirect is kept as the host's answer and not followed.
-async fn follow_apis(visit: &Visit, snapshot: &Snapshot, limit: usize) -> Apis {
+///
+/// With `deep`, a host that answered is also asked for a page that is not
+/// there. For the host whose front page only sends its visitors elsewhere,
+/// that is the one answer its own server gives.
+async fn follow_apis(visit: &Visit, snapshot: &Snapshot, limit: usize, deep: bool) -> Apis {
     let Ok(page_url) = Url::parse(&snapshot.page().url) else {
         return Apis::default();
     };
@@ -285,17 +339,25 @@ async fn follow_apis(visit: &Visit, snapshot: &Snapshot, limit: usize) -> Apis {
         let (visit, permits) = (visit.clone(), permits.clone());
         tasks.spawn(async move {
             let _permit = permits.acquire_owned().await.ok();
-            let outcome = if visit.guarded && guard::names_private_address(&candidate.url) {
+            let mut outcome = if visit.guarded && guard::names_private_address(&candidate.url) {
                 Err(private_target())
             } else {
                 load(
                     &visit,
                     candidate.url.clone(),
-                    MAX_API_BODY,
+                    MAX_SIDE_BODY,
                     Redirects::SameHost,
                 )
                 .await
             };
+            if deep && let Ok(answer) = &mut outcome {
+                // Where the host answered, which may be over another scheme
+                // than the one it was named with.
+                let place = Url::parse(&answer.page().url)
+                    .ok()
+                    .and_then(|host| probe::place(&host));
+                answer.probes = Some(ask_all(&visit, place.into_iter().collect()).await);
+            }
             (index, candidate, outcome)
         });
     }
@@ -635,6 +697,7 @@ mod tests {
             scripts: true,
             allow_private: false,
             follow_apis: None,
+            deep: false,
         }
     }
 
@@ -1622,14 +1685,14 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_start_of_what_an_api_host_sends_is_read() {
-        let (api, _) = recording(response("200 OK", &[], &"x".repeat(MAX_API_BODY + 1000))).await;
+        let (api, _) = recording(response("200 OK", &[], &"x".repeat(MAX_SIDE_BODY + 1000))).await;
         let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/api/items")"#)).await;
 
         let visit = following(3).fetch(&target(port, "/")).await.unwrap();
 
         let apis = visit.apis.unwrap();
         let answer = answer(&apis.followed[0]);
-        assert_eq!(answer.body.len(), MAX_API_BODY);
+        assert_eq!(answer.body.len(), MAX_SIDE_BODY);
         assert_eq!(
             answer.incomplete.as_deref(),
             Some("only the first 256 KiB of the page were examined")
@@ -1683,7 +1746,7 @@ mod tests {
         };
 
         let guarded = visit(fetcher.public_only.clone().unwrap(), true);
-        let apis = follow_apis(&guarded, &page, 3).await;
+        let apis = follow_apis(&guarded, &page, 3, false).await;
         assert_eq!(
             apis,
             Apis {
@@ -1695,7 +1758,7 @@ mod tests {
 
         // As it is when the target itself is on a private address.
         let open = visit(fetcher.open.clone(), false);
-        let apis = follow_apis(&open, &page, 3).await;
+        let apis = follow_apis(&open, &page, 3, false).await;
         assert_eq!(apis.followed.len(), 1);
         assert_eq!(answer(&apis.followed[0]).body, "secret");
     }
@@ -1761,6 +1824,390 @@ mod tests {
         assert_eq!(visit.hops.len(), 2);
         assert_eq!(visit.body, "the site");
         assert_eq!(*asked_other.lock().unwrap(), ["/home"]);
+    }
+
+    /// A fetcher that asks for pages that are not there, and follows API
+    /// hosts as well if `follow` says how many.
+    fn digging(follow: Option<usize>) -> Fetcher {
+        fetcher_with(Options {
+            deep: true,
+            follow_apis: follow,
+            ..options(Duration::from_secs(5))
+        })
+    }
+
+    /// A site that keeps what it was asked for: a page whose script is
+    /// `code`, an API under `/api` that refuses like Express, and a refusal
+    /// of its own for anything else.
+    async fn site_with_an_api(code: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let port = serve(move |request| {
+            let path = path(request);
+            seen.lock().unwrap().push(path.to_string());
+            match path {
+                "/" => page_loading(&["app.js".to_string()]),
+                "/app.js" => response("200 OK", &[], code),
+                _ if path.starts_with("/api/") => response(
+                    "404 Not Found",
+                    &[("X-Powered-By", "Express")],
+                    &format!("<pre>Cannot GET {path}</pre>"),
+                ),
+                _ => response("404 Not Found", &[("Server", "widget")], "nothing here"),
+            }
+        })
+        .await;
+        (port, asked)
+    }
+
+    /// The answer to a request for a missing page.
+    fn refusal(probe: &Probe) -> &Snapshot {
+        match &probe.outcome {
+            Outcome::Answered(answer) => answer,
+            Outcome::Failed(error) => panic!("{} was not answered: {error}", probe.url),
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_pages_are_not_asked_for_unless_asked() {
+        let (port, asked) = site_with_an_api("render()").await;
+
+        let visit = fetch(port, "/").await.unwrap();
+
+        assert_eq!(visit.probes, None);
+        assert_eq!(*asked.lock().unwrap(), ["/", "/app.js"]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_is_asked_for_next_to_the_page_and_under_the_api() {
+        let (port, asked) = site_with_an_api("render()").await;
+
+        let visit = digging(None).fetch(&target(port, "/")).await.unwrap();
+
+        // The page is scanned as it is without the asking.
+        assert_eq!(visit.page().status, 200);
+        assert_eq!(visit.scripts.len(), 1);
+        assert_eq!(visit.apis, None);
+
+        let probes = visit.probes.unwrap();
+        assert_eq!(probes.len(), 2);
+        assert_eq!(
+            probes[0].url,
+            format!("http://127.0.0.1:{port}/zss-missing-page")
+        );
+        assert_eq!((&probes[0].under, &probes[0].named_in), (&None, &None));
+        let next_to_the_page = refusal(&probes[0]);
+        assert_eq!(next_to_the_page.page().status, 404);
+        assert!(
+            next_to_the_page
+                .page()
+                .headers
+                .contains(&("server".into(), "widget".into()))
+        );
+        assert_eq!(next_to_the_page.body, "nothing here");
+
+        // The usual place for an API, which the code does not name.
+        assert_eq!(
+            probes[1].url,
+            format!("http://127.0.0.1:{port}/api/zss-missing-page")
+        );
+        assert_eq!(probes[1].under.as_deref(), Some("/api"));
+        assert_eq!(probes[1].named_in, None);
+        let under_the_api = refusal(&probes[1]);
+        assert_eq!(under_the_api.page().status, 404);
+        assert!(
+            under_the_api
+                .page()
+                .headers
+                .contains(&("x-powered-by".into(), "Express".into()))
+        );
+        assert_eq!(
+            under_the_api.body,
+            "<pre>Cannot GET /api/zss-missing-page</pre>"
+        );
+        // An answer is one response and what came with it.
+        assert!(under_the_api.scripts.is_empty());
+        assert_eq!((&under_the_api.apis, &under_the_api.probes), (&None, &None));
+
+        // After the page and its script, and one at a time.
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["/", "/app.js", "/zss-missing-page", "/api/zss-missing-page"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_paths_the_code_names_are_asked_under() {
+        let (port, asked) =
+            site_with_an_api(r#"fetch("/graphql",{method:"POST"}); get("/api/v1/users")"#).await;
+
+        let visit = digging(None).fetch(&target(port, "/")).await.unwrap();
+
+        let probes = visit.probes.unwrap();
+        let under: Vec<_> = probes
+            .iter()
+            .map(|probe| (probe.under.as_deref(), probe.named_in.as_deref()))
+            .collect();
+        assert_eq!(
+            under,
+            [
+                (None, None),
+                (Some("/graphql"), Some("app.js")),
+                (Some("/api"), Some("app.js")),
+            ]
+        );
+        assert!(
+            asked
+                .lock()
+                .unwrap()
+                .contains(&"/graphql/zss-missing-page".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_pages_are_asked_for_without_reading_scripts_too() {
+        let (port, asked) = site_with_an_api(r#"fetch("/graphql")"#).await;
+
+        let visit = fetcher_with(Options {
+            scripts: false,
+            deep: true,
+            ..options(Duration::from_secs(5))
+        })
+        .fetch(&target(port, "/"))
+        .await
+        .unwrap();
+
+        // What the script names is not known, so only the usual place.
+        assert_eq!(visit.probes.unwrap().len(), 2);
+        assert_eq!(
+            *asked.lock().unwrap(),
+            ["/", "/zss-missing-page", "/api/zss-missing-page"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_is_asked_for_where_the_page_ended_up() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let port = serve(move |request| {
+            seen.lock().unwrap().push(path(request).to_string());
+            match path(request) {
+                "/" => response("302 Found", &[("Location", "/app/")], ""),
+                "/app/" => response("200 OK", &[], "<p>the application</p>"),
+                _ => response("404 Not Found", &[], "no"),
+            }
+        })
+        .await;
+
+        let visit = digging(None).fetch(&target(port, "/")).await.unwrap();
+
+        let urls: Vec<_> = visit
+            .probes
+            .unwrap()
+            .into_iter()
+            .map(|probe| {
+                probe
+                    .url
+                    .rsplit_once(&port.to_string())
+                    .unwrap()
+                    .1
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(urls, ["/app/zss-missing-page", "/api/zss-missing-page"]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_that_redirects_is_followed_within_the_host_only() {
+        let (other, asked_other) = recording(response("200 OK", &[], "elsewhere")).await;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let port = serve(move |request| {
+            seen.lock().unwrap().push(path(request).to_string());
+            match path(request) {
+                "/" => response("200 OK", &[], "<p>hello</p>"),
+                // A site that sends the lost to a page of its own.
+                "/zss-missing-page" => response("302 Found", &[("Location", "/404")], ""),
+                "/404" => response("404 Not Found", &[("Server", "widget")], "lost"),
+                // And one part of it that sends them away.
+                _ => response(
+                    "301 Moved Permanently",
+                    &[
+                        ("Location", &format!("http://127.0.0.1:{other}/login")),
+                        ("X-Powered-By", "Express"),
+                    ],
+                    "",
+                ),
+            }
+        })
+        .await;
+
+        let visit = digging(None).fetch(&target(port, "/")).await.unwrap();
+
+        let probes = visit.probes.unwrap();
+        let within = refusal(&probes[0]);
+        assert_eq!(within.hops.len(), 2);
+        assert_eq!(within.page().status, 404);
+        assert_eq!(within.body, "lost");
+        let away = refusal(&probes[1]);
+        assert_eq!(away.hops.len(), 1);
+        assert_eq!(away.page().status, 301);
+        assert!(
+            away.page()
+                .headers
+                .contains(&("x-powered-by".into(), "Express".into()))
+        );
+        assert!(asked_other.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_missing_page_that_gets_no_answer_does_not_fail_the_scan() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let Some(request) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    let answer = match path(&request) {
+                        "/" => response("200 OK", &[("Connection", "close")], "<p>hello</p>"),
+                        "/zss-missing-page" => {
+                            response("404 Not Found", &[("Connection", "close")], "no")
+                        }
+                        // The connection is closed with nothing said.
+                        _ => return,
+                    };
+                    let _ = stream.write_all(answer.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let started = Instant::now();
+        let visit = digging(None).fetch(&target(port, "/")).await.unwrap();
+
+        assert_eq!(visit.body, "<p>hello</p>");
+        let probes = visit.probes.unwrap();
+        assert_eq!(refusal(&probes[0]).page().status, 404);
+        let Outcome::Failed(error) = &probes[1].outcome else {
+            panic!("a closed connection answered");
+        };
+        assert!(!error.is_empty());
+        // Refused outright, and not waited for.
+        assert!(!error.starts_with("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn missing_pages_are_asked_for_within_the_time_allowed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            let mut first = true;
+            while let Ok((mut stream, _)) = listener.accept().await {
+                // The page is served, and nothing after it.
+                if first && read_request(&mut stream).await.is_some() {
+                    let page = response("200 OK", &[("Connection", "close")], "<p>hello</p>");
+                    let _ = stream.write_all(page.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    first = false;
+                } else {
+                    held.push(stream);
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let visit = fetcher_with(Options {
+            deep: true,
+            ..options(Duration::from_millis(600))
+        })
+        .fetch(&target(port, "/"))
+        .await
+        .unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(visit.body, "<p>hello</p>");
+        let probes = visit.probes.unwrap();
+        assert_eq!(probes.len(), 2);
+        for probe in &probes {
+            assert_eq!(
+                probe.outcome,
+                Outcome::Failed("timed out after 0.6s (--timeout allows more)".into()),
+                "{}",
+                probe.url
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_followed_host_is_asked_for_a_missing_page_as_well() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let api = serve(move |request| {
+            seen.lock().unwrap().push(path(request).to_string());
+            match path(request) {
+                // Nothing at the front but the way to the documentation.
+                "/" => response("302 Found", &[("Location", "https://docs.site.test/")], ""),
+                other => response(
+                    "404 Not Found",
+                    &[("X-Powered-By", "Express")],
+                    &format!("<pre>Cannot GET {other}</pre>"),
+                ),
+            }
+        })
+        .await;
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/v1/users")"#)).await;
+
+        let visit = digging(Some(3)).fetch(&target(port, "/")).await.unwrap();
+
+        let apis = visit.apis.unwrap();
+        let host = answer(&apis.followed[0]);
+        assert_eq!(host.page().status, 302);
+        let probes = host.probes.as_ref().unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(
+            probes[0].url,
+            format!("http://127.0.0.1:{api}/zss-missing-page")
+        );
+        assert_eq!((&probes[0].under, &probes[0].named_in), (&None, &None));
+        assert_eq!(
+            refusal(&probes[0]).body,
+            "<pre>Cannot GET /zss-missing-page</pre>"
+        );
+        assert_eq!(*asked.lock().unwrap(), ["/", "/zss-missing-page"]);
+        // The site was asked on its own account.
+        assert_eq!(visit.probes.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_followed_host_is_asked_only_what_was_asked_for() {
+        let (api, asked) = recording(response("404 Not Found", &[], "no")).await;
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/v1/users")"#)).await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        let apis = visit.apis.unwrap();
+        assert_eq!(answer(&apis.followed[0]).probes, None);
+        assert_eq!(*asked.lock().unwrap(), ["/"]);
+        assert_eq!(visit.probes, None);
+    }
+
+    #[tokio::test]
+    async fn a_followed_host_that_was_not_reached_is_not_asked_again() {
+        // Bound and released, so that nothing is listening on the port.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = closed.local_addr().unwrap().port();
+        drop(closed);
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/v1/users")"#)).await;
+
+        let visit = digging(Some(3)).fetch(&target(port, "/")).await.unwrap();
+
+        let apis = visit.apis.unwrap();
+        assert!(matches!(apis.followed[0].outcome, Outcome::Failed(_)));
+        assert_eq!(visit.probes.unwrap().len(), 2);
     }
 
     #[test]

@@ -50,6 +50,10 @@ pub struct Snapshot {
     /// them was asked for.
     #[serde(default)]
     pub apis: Option<Apis>,
+    /// What the host answered when asked for pages that are not there, when
+    /// that was asked for.
+    #[serde(default)]
+    pub probes: Option<Vec<Probe>>,
 }
 
 /// What became of the scripts a page loads.
@@ -86,15 +90,31 @@ pub struct Followed {
     pub outcome: Outcome,
 }
 
-/// How a visit to a followed host went.
+/// How a request beside the one for the page went: to a followed host, or
+/// for a page that is not there.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
-    /// What the host sent. Nothing is followed from here: this snapshot has
-    /// no scripts, and names no hosts of its own.
+    /// What was sent. Nothing is followed from here: this snapshot has no
+    /// scripts, and names no hosts of its own.
     Answered(Box<Snapshot>),
-    /// Why the host could not be visited.
+    /// Why there was no answer.
     Failed(String),
+}
+
+/// A request for a page that is not there, made to see how the server
+/// refuses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Probe {
+    /// The address that was asked for.
+    pub url: String,
+    /// The path of the API that the missing page was asked for under, such
+    /// as `/api`. `None` for the one asked for next to the page itself.
+    pub under: Option<String>,
+    /// Where the site names that path: `the page`, or a script's file.
+    /// `None` when it does not, and the path was tried as the usual place.
+    pub named_in: Option<String>,
+    pub outcome: Outcome,
 }
 
 impl Snapshot {

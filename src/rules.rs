@@ -91,6 +91,9 @@ pub enum Source {
     /// The issuer of the certificate of the server that sent the page, as a
     /// distinguished name.
     CertIssuer,
+    /// What a server sent along with an error status: the page itself when
+    /// it is one, and the answers to requests for pages that are not there.
+    ErrorPage,
 }
 
 /// One observation that points to a technology.
@@ -259,6 +262,7 @@ enum Where {
     Script,
     Code,
     CertificateIssuer,
+    ErrorPage,
 }
 
 impl Written {
@@ -311,6 +315,7 @@ impl WrittenSignal {
             (Where::Script, None) => Source::Script,
             (Where::Code, None) => Source::ScriptBody,
             (Where::CertificateIssuer, None) => Source::CertIssuer,
+            (Where::ErrorPage, None) => Source::ErrorPage,
         };
         // A header or a meta tag says something by being there. The other
         // sources are always there, so only what is in them does.

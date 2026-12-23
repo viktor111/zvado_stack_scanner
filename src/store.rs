@@ -188,9 +188,11 @@ pub fn load(path: &Path) -> Result<(Target, Snapshot), String> {
         .map_err(|reason| format!("not a snapshot: its address cannot be scanned: {reason}"))?;
     let mut snapshot = kept.snapshot;
     tidy(&mut snapshot)?;
+    tidy_probes(&mut snapshot)?;
     for followed in snapshot.apis.iter_mut().flat_map(|apis| &mut apis.followed) {
         if let Outcome::Answered(answer) = &mut followed.outcome {
             tidy(answer)?;
+            tidy_probes(answer)?;
             // Following goes one step from the page, and no further.
             answer.apis = None;
         }
@@ -214,11 +216,24 @@ fn tidy(snapshot: &mut Snapshot) -> Result<(), String> {
     Ok(())
 }
 
+/// The same for the answers to requests for pages that are not there. Such
+/// an answer is one response and what came with it, and leads nowhere.
+fn tidy_probes(snapshot: &mut Snapshot) -> Result<(), String> {
+    for probe in snapshot.probes.iter_mut().flatten() {
+        if let Outcome::Answered(answer) = &mut probe.outcome {
+            tidy(answer)?;
+            answer.apis = None;
+            answer.probes = None;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::snapshot::{Apis, Followed, ScriptCount};
-    use crate::testing::{Scratch, certificate, page, script, snapshot};
+    use crate::testing::{Scratch, certificate, page, probe, script, snapshot};
 
     fn target(input: &str) -> Target {
         Target::parse(input).unwrap()
@@ -276,6 +291,28 @@ mod tests {
             refused: 1,
             elsewhere: vec!["api.payments.test".into()],
         });
+        let mut unanswered = probe(Some("/graphql"), 404, &[], "");
+        unanswered.outcome = Outcome::Failed("timed out after 10s".into());
+        visit.probes = Some(vec![
+            probe(
+                None,
+                404,
+                &[("server", "nginx")],
+                "<hr><center>nginx</center>",
+            ),
+            probe(
+                Some("/api"),
+                404,
+                &[("x-powered-by", "Express")],
+                "<pre>Cannot GET /api/zss-missing-page</pre>",
+            ),
+            unanswered,
+        ]);
+        if let Some(apis) = &mut visit.apis
+            && let Outcome::Answered(answer) = &mut apis.followed[0].outcome
+        {
+            answer.probes = Some(vec![probe(None, 404, &[], r#"{"detail":"Not Found"}"#)]);
+        }
         visit
     }
 
@@ -617,5 +654,47 @@ mod tests {
             [("x-powered-by".to_string(), "Express".to_string())]
         );
         assert_eq!(answer.apis, None);
+    }
+
+    #[test]
+    fn the_answer_to_a_request_for_a_missing_page_is_held_to_it_too() {
+        // One asked of the site, and one asked of a host it led to.
+        for place in [
+            "/snapshot/probes/1/outcome/answered",
+            "/snapshot/apis/followed/0/outcome/answered/probes/0/outcome/answered",
+        ] {
+            // Without a response, there is nothing to judge.
+            let reason = refused(&saved_with(|json| {
+                json.pointer_mut(place).unwrap()["hops"] = serde_json::json!([]);
+            }));
+            assert_eq!(reason, "not a snapshot: it records no response", "{place}");
+
+            let scratch = Scratch::new();
+            let content = saved_with(|json| {
+                let answer = json.pointer_mut(place).unwrap();
+                answer["hops"][0]["headers"] = serde_json::json!([["X-Powered-By", "Express"]]);
+                // An answer leads nowhere, whatever a file says.
+                answer["probes"] = serde_json::json!([{
+                    "url": "https://site.test/deeper",
+                    "under": null,
+                    "named_in": null,
+                    "outcome": {"failed": "never asked"}
+                }]);
+                answer["apis"] = serde_json::json!({
+                    "followed": [], "over_limit": 9, "refused": 0, "elsewhere": []
+                });
+            });
+            let (_, read) = load(&scratch.write("x.json", &content)).unwrap();
+
+            let read = serde_json::json!({ "snapshot": read });
+            let answer = read.pointer(place).unwrap();
+            assert_eq!(
+                answer["hops"][0]["headers"],
+                serde_json::json!([["x-powered-by", "Express"]]),
+                "{place}"
+            );
+            assert_eq!(answer["probes"], serde_json::Value::Null, "{place}");
+            assert_eq!(answer["apis"], serde_json::Value::Null, "{place}");
+        }
     }
 }

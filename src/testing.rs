@@ -11,7 +11,7 @@ use crate::cert::CertInfo;
 use crate::detect::Detection;
 use crate::rules::Category;
 use crate::scan::{Api, Report};
-use crate::snapshot::{Hop, Script, Snapshot};
+use crate::snapshot::{Hop, Outcome, Probe, Script, Snapshot};
 use crate::target::Target;
 
 /// A visit to `https://site.test/` that got `headers` and `body` in a single
@@ -33,6 +33,22 @@ pub fn snapshot(headers: &[(&str, &str)], body: &str) -> Snapshot {
         scripts: Vec::new(),
         script_count: None,
         apis: None,
+        probes: None,
+    }
+}
+
+/// The answer to a request for a page that is not there: next to the page
+/// at `https://site.test/`, or under the API path `under`.
+pub fn probe(under: Option<&str>, status: u16, headers: &[(&str, &str)], body: &str) -> Probe {
+    let url = format!("https://site.test{}/zss-missing-page", under.unwrap_or(""));
+    let mut answer = snapshot(headers, body);
+    answer.hops[0].url = url.clone();
+    answer.hops[0].status = status;
+    Probe {
+        url,
+        under: under.map(str::to_string),
+        named_in: under.map(|_| "app.js".to_string()),
+        outcome: Outcome::Answered(Box::new(answer)),
     }
 }
 
@@ -96,6 +112,7 @@ pub fn report_with(target: &str, technologies: Vec<Detection>) -> Report {
         notes: Vec::new(),
         scripts: None,
         apis: None,
+        probes: None,
         certificate: None,
         error: None,
     }
@@ -113,6 +130,7 @@ pub fn api(url: &str, named_in: &str, technologies: Vec<Detection>) -> Api {
         address: Some("192.0.2.20:443".to_string()),
         technologies,
         hidden: 0,
+        probes: None,
         certificate: None,
         error: None,
     }

@@ -12,7 +12,7 @@ use crate::cert::CertInfo;
 use crate::detect::{self, Detection};
 use crate::fetch::Fetcher;
 use crate::rules::Rules;
-use crate::snapshot::{Apis, Followed, Outcome, Snapshot};
+use crate::snapshot::{Apis, Followed, Outcome, Probe, Snapshot};
 use crate::store::Store;
 use crate::target::Target;
 use crate::text;
@@ -53,10 +53,52 @@ pub struct Report {
     /// What the API hosts that the site's code names run on, when following
     /// them was asked for.
     pub apis: Option<Vec<Api>>,
+    /// How the host answered requests for pages that are not there, when
+    /// those were asked for. What the answers showed is among the
+    /// technologies.
+    pub probes: Option<Vec<Probed>>,
     /// The certificate of the server that sent the page.
     pub certificate: Option<CertInfo>,
     /// Why the target was not scanned, when it was not.
     pub error: Option<String>,
+}
+
+/// A request for a page that is not there, and how it was answered.
+#[derive(Debug, Clone, Serialize)]
+pub struct Probed {
+    /// The address that was asked for.
+    pub url: String,
+    /// The path of the API it was asked for under, such as `/api`. `None`
+    /// for the one next to the page.
+    pub under: Option<String>,
+    /// Where the site names that path, when it does.
+    pub named_in: Option<String>,
+    /// The HTTP status of the answer.
+    pub status: Option<u16>,
+    /// Why there was no answer, when there was none.
+    pub error: Option<String>,
+}
+
+impl Probed {
+    fn of(probe: &Probe) -> Self {
+        let (status, error) = match &probe.outcome {
+            Outcome::Answered(answer) => (Some(answer.page().status), None),
+            Outcome::Failed(error) => (None, Some(error.clone())),
+        };
+        Probed {
+            url: probe.url.clone(),
+            under: probe.under.clone(),
+            named_in: probe.named_in.clone(),
+            status,
+            error,
+        }
+    }
+
+    fn all(probes: &Option<Vec<Probe>>) -> Option<Vec<Probed>> {
+        probes
+            .as_ref()
+            .map(|probes| probes.iter().map(Probed::of).collect())
+    }
 }
 
 /// A host that was followed from the site's code, and what it runs on.
@@ -80,6 +122,9 @@ pub struct Api {
     /// How many further technologies were left out for being less likely
     /// than asked for.
     pub hidden: usize,
+    /// How the host answered a request for a page that is not there, when
+    /// that was asked for.
+    pub probes: Option<Vec<Probed>>,
     pub certificate: Option<CertInfo>,
     /// Why the host was not visited, when it was not.
     pub error: Option<String>,
@@ -100,6 +145,7 @@ impl Api {
                     address: None,
                     technologies: Vec::new(),
                     hidden: 0,
+                    probes: None,
                     certificate: None,
                     error: Some(error),
                 };
@@ -118,6 +164,7 @@ impl Api {
             address: page.address.clone(),
             technologies,
             hidden,
+            probes: Probed::all(&answer.probes),
             certificate: answer.certificate,
             error: None,
         }
@@ -213,6 +260,7 @@ impl Report {
             notes: Vec::new(),
             scripts: None,
             apis: None,
+            probes: None,
             certificate: None,
             error: Some(error),
         }
@@ -280,6 +328,7 @@ impl Report {
             technologies,
             notes,
             scripts,
+            probes: Probed::all(&snapshot.probes),
             apis: snapshot.apis.map(|apis| {
                 apis.followed
                     .into_iter()
@@ -431,6 +480,17 @@ mod tests {
         retries: u32,
         min_confidence: u8,
     ) -> Scanner {
+        scanner_asking(store, follow_apis, false, retries, min_confidence)
+    }
+
+    /// A scanner that also asks for pages that are not there, if `deep`.
+    fn scanner_asking(
+        store: Option<Store>,
+        follow_apis: Option<usize>,
+        deep: bool,
+        retries: u32,
+        min_confidence: u8,
+    ) -> Scanner {
         let fetcher = Fetcher::new(fetch::Options {
             timeout: Duration::from_secs(5),
             user_agent: "zss-test".into(),
@@ -438,6 +498,7 @@ mod tests {
             scripts: true,
             allow_private: false,
             follow_apis,
+            deep,
         })
         .unwrap();
         Scanner::new(
@@ -1100,6 +1161,182 @@ mod tests {
                 "3 API hosts on private addresses were not followed (--allow-private follows them)",
             ]
         );
+    }
+
+    /// A site that shows nothing of itself on its page: files handed out by
+    /// nginx, with an API under `/api` that FastAPI answers.
+    async fn a_site_that_hides_its_backend() -> u16 {
+        serve(|request| {
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            if path == "/" {
+                response(
+                    "200 OK",
+                    &[],
+                    &page(r#"<script src="/app.js"></script>"#, r#"<div id="root"></div>"#),
+                )
+            } else if path == "/app.js" {
+                response("200 OK", &[], r#"fetch("/api/items").then(render)"#)
+            } else if path.starts_with("/api/") {
+                response(
+                    "404 Not Found",
+                    &[("Server", "uvicorn"), ("Content-Type", "application/json")],
+                    r#"{"detail":"Not Found"}"#,
+                )
+            } else {
+                response(
+                    "404 Not Found",
+                    &[],
+                    "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.25.3</center>\r\n</body>\r\n</html>\r\n",
+                )
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn what_a_missing_page_shows_is_part_of_the_scan() {
+        let port = a_site_that_hides_its_backend().await;
+
+        let plain = scanner(0, 50).scan(&target(port, "/")).await;
+        let deep = scanner_asking(None, None, true, 0, 50)
+            .scan(&target(port, "/"))
+            .await;
+
+        // The page gives nothing away.
+        assert!(plain.technologies.is_empty(), "{:?}", names(&plain));
+        assert!(plain.probes.is_none());
+
+        // Python first: two of the others say so.
+        assert_eq!(names(&deep), ["Python", "FastAPI", "Uvicorn", "nginx"]);
+        let nginx = &deep.technologies[3];
+        assert_eq!(nginx.version.as_deref(), Some("1.25.3"));
+        assert_eq!(
+            nginx.evidence,
+            ["error page <hr><center>nginx/1.25.3</center> (missing page)"]
+        );
+        assert_eq!(
+            deep.technologies[1].evidence,
+            [r#"error page {"detail":"Not Found"} (missing page under /api)"#]
+        );
+        assert_eq!(
+            deep.technologies[2].evidence,
+            ["header server: uvicorn (missing page under /api)"]
+        );
+
+        let probes = deep.probes.as_deref().unwrap();
+        assert_eq!(probes.len(), 2);
+        assert_eq!(
+            probes[0].url,
+            format!("http://127.0.0.1:{port}/zss-missing-page")
+        );
+        assert_eq!((probes[0].status, &probes[0].error), (Some(404), &None));
+        assert_eq!((&probes[0].under, &probes[0].named_in), (&None, &None));
+        assert_eq!(probes[1].under.as_deref(), Some("/api"));
+        assert_eq!(probes[1].named_in.as_deref(), Some("app.js"));
+        assert_eq!(probes[1].status, Some(404));
+        // The page itself loaded: there is no error page to warn about.
+        assert_eq!(deep.status, Some(200));
+        assert!(deep.notes.is_empty(), "{:?}", deep.notes);
+    }
+
+    #[tokio::test]
+    async fn a_saved_scan_keeps_how_the_site_refused() {
+        let port = a_site_that_hides_its_backend().await;
+        let scratch = Scratch::new();
+        let scanner = scanner_asking(Some(Store::open(&scratch.0).unwrap()), None, true, 0, 50);
+
+        let live = scanner.scan(&target(port, "/")).await;
+
+        assert_eq!(names(&live), ["Python", "FastAPI", "Uvicorn", "nginx"]);
+        let files = store::files(&scratch.0).unwrap();
+        let (saved_target, saved) = store::load(&files[0]).unwrap();
+        let replayed = Report::of(&saved_target, saved, &Rules::built_in(), 50);
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&live).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_followed_host_shows_how_it_refuses_too() {
+        // An API host with nothing at its front but the way elsewhere.
+        let api = serve(|request| match request.split(' ').nth(1) {
+            Some("/") => response("302 Found", &[("Location", "https://docs.site.test/")], ""),
+            _ => response(
+                "404 Not Found",
+                &[],
+                r#"{"message":"Route GET:/zss-missing-page not found","error":"Not Found","statusCode":404}"#,
+            ),
+        })
+        .await;
+        let port = serve(move |request| {
+            if request.starts_with("GET / ") {
+                response(
+                    "200 OK",
+                    &[],
+                    &format!(r#"<script>fetch("http://127.0.0.1:{api}/v1/items")</script>"#),
+                )
+            } else {
+                response("404 Not Found", &[], "")
+            }
+        })
+        .await;
+
+        let followed = scanner_with(None, Some(3), 0, 50)
+            .scan(&target(port, "/"))
+            .await;
+        let deep = scanner_asking(None, Some(3), true, 0, 50)
+            .scan(&target(port, "/"))
+            .await;
+
+        let host = &followed.followed()[0];
+        assert!(host.technologies.is_empty(), "{:?}", found_at(host));
+        assert!(host.probes.is_none());
+
+        let host = &deep.followed()[0];
+        assert_eq!(found_at(host), ["Fastify", "Node.js"]);
+        assert_eq!(host.status, Some(302));
+        assert_eq!(
+            host.redirects_to.as_deref(),
+            Some("https://docs.site.test/")
+        );
+        let probes = host.probes.as_deref().unwrap();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(
+            probes[0].url,
+            format!("http://127.0.0.1:{api}/zss-missing-page")
+        );
+        assert_eq!(probes[0].status, Some(404));
+    }
+
+    #[test]
+    fn a_request_that_got_no_answer_is_reported_with_the_reason() {
+        let mut visit = snapshot(&[], "<p>hello</p>");
+        let mut unanswered = crate::testing::probe(Some("/api"), 404, &[], "");
+        unanswered.outcome = Outcome::Failed("timed out after 10s (--timeout allows more)".into());
+        visit.probes = Some(vec![
+            crate::testing::probe(None, 200, &[], "<p>hello</p>"),
+            unanswered,
+        ]);
+
+        let report = Report::of(
+            &Target::parse("site.test").unwrap(),
+            visit,
+            &Rules::built_in(),
+            50,
+        );
+
+        let probes = report.probes.as_deref().unwrap();
+        assert_eq!((probes[0].status, &probes[0].error), (Some(200), &None));
+        assert_eq!(probes[1].status, None);
+        assert_eq!(
+            probes[1].error.as_deref(),
+            Some("timed out after 10s (--timeout allows more)")
+        );
+        assert_eq!(probes[1].url, "https://site.test/api/zss-missing-page");
+        // Not being answered there is nothing to remark on for the site.
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert!(report.error.is_none());
     }
 
     #[test]

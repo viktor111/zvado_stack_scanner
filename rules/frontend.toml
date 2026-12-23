@@ -35,6 +35,8 @@ signals = [
   { where = "header", name = "x-powered-by", pattern = '^Next\.js', weight = 0.95 },
   { where = "header", name = "x-nextjs-cache", weight = 0.95 },
   { where = "header", name = "x-nextjs-prerender", weight = 0.95 },
+  # Its own page for what it cannot find.
+  { where = "error-page", pattern = 'class="next-error-h1"', weight = 0.95 },
 ]
 
 [[tech]]

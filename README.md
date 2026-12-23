@@ -53,6 +53,7 @@ zss example.com -o json                    # for scripts
 zss example.com -m 0                       # include the unlikely guesses
 zss example.com --no-scripts               # one request: the page and nothing else
 zss example.com --follow-apis              # also look at the API hosts its code calls
+zss example.com --deep                     # also see how it answers for a page that is not there
 zss localhost:3000                         # a site on your own machine
 zss staging.internal --insecure            # certificate cannot be verified
 zss example.com --rules my-rules.toml      # with rules of your own
@@ -68,7 +69,7 @@ a comment.
 | Option | Default | Meaning |
 |---|---|---|
 | `-f, --file <PATH>` | | Read more targets from a file; `-` reads stdin |
-| `-t, --timeout <SECONDS>` | 10 | Time allowed per attempt for a target: its redirects, its page, the page's scripts and the hosts followed from it |
+| `-t, --timeout <SECONDS>` | 10 | Time allowed per attempt for a target: its redirects, its page, the page's scripts, the hosts followed from it and the missing pages asked for |
 | `-r, --retries <N>` | 1 | Extra attempts for a target that cannot be reached |
 | `-j, --concurrency <N>` | 16 | Targets scanned at the same time |
 | `-m, --min-confidence <PERCENT>` | 50 | Leave out technologies less likely than this |
@@ -77,6 +78,7 @@ a comment.
 | `--no-scripts` | | Read the page only, without fetching the scripts it loads |
 | `--follow-apis` | | Also visit the API hosts that the site's code calls (see [API hosts](#api-hosts)) |
 | `--follow-limit <N>` | 3 | Most API hosts followed from one site; needs `--follow-apis` |
+| `--deep` | | Also ask the site for pages that are not there, and read how it refuses (see [Missing pages](#missing-pages)) |
 | `--allow-private` | | Let a public site lead the scan to private addresses (see [Private addresses](#private-addresses)) |
 | `-A, --user-agent <STRING>` | `zss/<version>` | What to send as the User-Agent header |
 | `--rules <PATH>` | | Read more rules from a TOML file (see [Rules](#rules)); may be given more than once |
@@ -87,10 +89,10 @@ a comment.
 ## What is looked at
 
 `zss` requests what a browser would: the target's page, following up to 10
-redirects, and then the scripts the page loads. It does not probe other paths,
-and it runs nothing it downloads. With `--follow-apis` it also requests the
-front page of the API hosts that the site's code calls. From the responses it
-reads:
+redirects, and then the scripts the page loads. It asks for nothing else, and
+it runs nothing it downloads. With `--follow-apis` it also requests the front
+page of the API hosts that the site's code calls, and with `--deep` a page
+that is not there, to see the error page. From the responses it reads:
 
 | Source | Examples |
 |---|---|
@@ -101,6 +103,7 @@ reads:
 | Addresses of scripts the page loads | `…/jquery-3.7.1.min.js`, `/build/assets/app-….js` |
 | The code of those scripts, and of scripts written into the page | `rendererPackageName:"react-dom"`, `/*! jQuery v3.7.1 \|`, `__vite__mapDeps` |
 | Issuer of the TLS certificate | certificates Amazon and Azure issue for their own services |
+| An error page, when that is what came back | `<pre>Cannot GET /x</pre>`, `Whitelabel Error Page`, `{"detail":"Not Found"}` |
 
 At most the first 2 MiB of a page are read.
 
@@ -182,7 +185,72 @@ merged into the site's own list.
   scanned.
 
 An API on the same host as the page, under a path like `/api/`, is not another
-host: the page's own response already shows what that server sends.
+host, and is not found this way. `--deep` is for that one.
+
+### Missing pages
+
+A page that loads shows what its author put there. A page that is not there is
+answered by the framework, in its own words, and those are often the only
+place a backend names itself. `--deep` asks for such pages:
+
+```
+$ zss httpbin.org --deep --explain
+╭─ httpbin.org ────────────────────────────────────────────────────── 4 found ─╮
+│ Page      https://httpbin.org/                                               │
+│           200 OK, 3 scripts read                                             │
+│ Deep      404 Not Found for a missing page                                   │
+│           404 Not Found for one under /api                                   │
+│ Frontend  React 18.3.1  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                            │
+│             code in swagger-ui-bundle.js: version:"18.3.1",rendererPackageN… │
+│             html data-reactroot=                                             │
+│           jQuery 2.2.4  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                            │
+│             code in jquery.min.js: jQuery v2.2.4 | (c)                       │
+│             script /flasgger_static/lib/jquery.min.js                        │
+│ Backend   Flask         ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░░░  85%                            │
+│             error page The requested URL was not found on the server. If yo… │
+│           Python        ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░░░  85%                            │
+│             implied by Flask                                                 │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+Without `--deep` the same site shows React and jQuery and no backend at all.
+
+- One page is asked for next to the target's page: `/zss-missing-page`, or
+  `/app/zss-missing-page` for a page at `/app/`. The name says who is asking
+  to anyone reading the site's logs.
+- One more is asked for under each path the site's API answers at, because
+  the API is often another program than the one that serves the pages, behind
+  the same host: `/api/zss-missing-page`.
+  - Those paths are the ones the page and its scripts name on the site's own
+    host: `"/api/users"` gives `/api`, `"/graphql"` gives `/graphql`,
+    `"/shop/api/v2/items"` gives `/shop/api`. A path counts when one of its
+    first three parts is `api`, `graphql`, `gql`, `rest`, `rpc` or `wp-json`,
+    or a version such as `v2` that is not a version of files
+    (`/assets/v4/…`).
+  - At most 3 such paths are asked under, the named ones first.
+  - `/api` is tried even when nothing names it, being where an API usually
+    is, unless the code already names 3 others.
+- With `--follow-apis`, each host that was followed and answered is asked for
+  `/zss-missing-page` as well. An API with nothing at its front page usually
+  says more here.
+- That is all that is asked: `GET` requests for one made-up name, one after
+  the other. No path is tried because it might hold something: no admin
+  pages, no configuration files, no list of common names. `zss` reads how a
+  site refuses, and looks for nothing a site did not mean to hand out.
+- What comes back with an error status (400 and above) is read as an error
+  page, by the `error-page` signals of the [rules](#rules). The headers and
+  cookies sent with it count like the page's own, whatever the status. With
+  `--explain`, evidence from one of these requests says so: `(missing page)`,
+  `(missing page under /api)`.
+- A redirect is followed within the host only, as for an API host.
+- The page's own response is read the same way when it is an error, with or
+  without `--deep`.
+- The requests share the target's `--timeout`. One that gets no answer is
+  shown as such on the card, and the target still counts as scanned.
+
+Many sites answer a missing page with a page of their own design, or with the
+application itself, and then there is nothing more to see: the card shows the
+status, and no technology is added.
 
 ### Private addresses
 
@@ -278,13 +346,14 @@ Each signal says where to look, what for, and how much finding it is worth:
 
 | `where` | What `pattern` is matched against |
 |---|---|
-| `header` | The value of the response header called `name`, in the page's response or a redirect's |
+| `header` | The value of the response header called `name`, in the page's response or a redirect's, and with `--deep` in the answer for a missing page |
 | `cookie` | The name of a cookie that was set |
 | `html` | The page's HTML, as text |
 | `meta` | The content of the `<meta>` tag called `name` |
 | `script` | The address of a script the page loads |
 | `code` | The code of a script the page loads, or of one written into the page |
 | `certificate-issuer` | The issuer of the server's certificate, as a distinguished name |
+| `error-page` | The body of a response with an error status (400 and above): the page itself when it is one, and with `--deep` the answers for missing pages |
 
 - `pattern` is a [regular expression](https://docs.rs/regex/latest/regex/#syntax)
   that has to match somewhere in the text. Case is ignored, except in `code`.
@@ -307,6 +376,10 @@ What makes a signal a good one:
 - A pattern for `code` should look for what survives bundling and minifying:
   text inside strings, property names, licence comments. Minifiers choose
   their own quotes, so a string may sit between `"`, `'` or backticks.
+- A pattern for `error-page` should be what the technology says when nobody
+  has written an error page for it: the wording and markup of its default.
+  Short answers such as `{"detail":"Not Found"}` are common words, so match
+  the whole body (`^\s*…\s*$`) and give them less weight.
 
 ### Rules of your own
 
@@ -351,8 +424,8 @@ before and after.
 - A snapshot holds everything the server sent: every response's headers,
   **including the cookies it set**, the page, the scripts that were read, and
   the certificate's details. With `--follow-apis` it holds the same for each
-  host that was followed. Treat a snapshot of a private site like the site
-  itself.
+  host that was followed, and with `--deep` the answers for the missing
+  pages. Treat a snapshot of a private site like the site itself.
 - Most snapshots are under a megabyte. A site with large scripts comes to
   several, and the limits on what is read put the ceiling near 20 MiB.
 - The file is JSON and says which layout it is in (`"format": 1`). A snapshot
@@ -361,9 +434,10 @@ before and after.
   the `.json` files. `--min-confidence`, `--explain`, `--output` and `--rules`
   apply as they do to a scan; the options about requests have nothing to act
   on.
-- A replay shows the API hosts that were followed when the snapshot was taken.
-  It cannot follow others, which is why `--follow-apis` is refused with
-  `--replay`: to see the hosts of a site, scan it with `--follow-apis`.
+- A replay shows the API hosts that were followed when the snapshot was taken,
+  and the missing pages that were asked for. It cannot ask for more, which is
+  why `--follow-apis` and `--deep` are refused with `--replay`: to see the
+  hosts of a site or its error pages, scan it with those options.
 - A replayed report is the report the scan gave, as long as the rules are the
   same: the certificate's `days_left`, for one, is as it was on the day of the
   scan.
@@ -381,7 +455,8 @@ scanned. Its report carries a note, because what was examined is the error
 page, which may come from a firewall or CDN in front of the site.
 
 An API host that could not be reached does not change the exit code: the
-target was scanned, and the card says what became of the host.
+target was scanned, and the card says what became of the host. The same goes
+for a missing page that got no answer.
 
 An unusable target on the command line is a usage error. An unusable line in a
 targets file becomes an `error` result, and the rest of the file is still
@@ -409,7 +484,10 @@ exits with 2.
   page lists and how many were read, every technology with its evidence, and
   the certificate. With `--follow-apis`, `apis` is an array with the same for
   each host that was followed, and where the host is named (`named_in`);
-  without it, `apis` is `null`.
+  without it, `apis` is `null`. With `--deep`, `probes` lists the missing
+  pages that were asked for, for the site and for each followed host: the
+  address, the path it was asked under (`under`), where that path is named,
+  and the status or the error that came back; without it, `probes` is `null`.
 
 Cards and tables replace control characters and text-direction marks in
 anything the server sent with `�`, so a site cannot write escape sequences to
@@ -421,15 +499,26 @@ JSON requires.
 - Only what is visible in one page load is seen. A backend that sets no
   telling header or cookie is not found, which is common behind a CDN.
   `--follow-apis` finds some of those, when the backend is on a host of its
-  own that the page's code names.
+  own that the page's code names, and `--deep` some more, when the backend
+  answers a missing page in its own words.
 - An API host is found only if its address is written out in the page or in a
   script that was read. One that is put together as the code runs, or named
   only in a script past the first 16, is missed.
 - A host under the site's domain is not always the site's backend. On the
   domain of a large company it may belong to another product; the card says
   which file names it.
-- Only the front page of an API host is requested, so a backend that shows
-  itself only where its API answers is not found there.
+- Only the front page of an API host is requested, and with `--deep` one
+  missing page, so a backend that shows itself only where its API answers is
+  not found there.
+- An error page says what answered that request. Behind a CDN, a gateway or a
+  firewall that may be the thing in front and not the application: a site
+  that refuses everything unknown at its edge shows the edge. A site with an
+  error page of its own shows nothing more.
+- An API under a path is asked only where the code that was read names it, or
+  at `/api`. One under any other name is missed.
+- A short error page proves less than a header does. Go's `404 page not
+  found` is also what Traefik and other programs written in Go answer, so it
+  says Go and is given 60%.
 - Scripts are read, not run. What a page loads only once its code runs (most of
   a large application, and everything on a page that starts from a loader
   script) is not seen, nor is anything past the first 16 scripts.
@@ -449,7 +538,7 @@ JSON requires.
   challenge. The card shows the status; `--user-agent` sends a different
   identity.
 - Certificates are checked against the system's trust store.
-- About 70 technologies are known.
+- About 85 technologies are known.
 
 ## Development
 

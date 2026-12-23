@@ -9,6 +9,8 @@ signals = [
   { where = "cookie", pattern = '^\.AspNetCore\.', weight = 0.95 },
   # Both need a server to talk to; blazor.webassembly.js does not.
   { where = "html", pattern = '_framework/blazor\.(?:server|web)\.js', weight = 0.9 },
+  # How its controllers report a problem, as the framework fills it in.
+  { where = "error-page", pattern = '"type":\s*"https://tools\.ietf\.org/html/rfc(?:7231|9110)#section-[\d.]+",\s*"title":\s*"[^"]*",\s*"status":\s*\d+,\s*"traceId":', weight = 0.9 },
 ]
 
 [[tech]]
@@ -25,6 +27,8 @@ signals = [
   { where = "html", pattern = 'name="__VIEWSTATE"', weight = 0.95 },
   # Shared with ASP.NET Core.
   { where = "html", pattern = 'name="__RequestVerificationToken"', weight = 0.6 },
+  { where = "error-page", pattern = 'ASP\.NET Version:\s*(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+  { where = "error-page", pattern = '''Server Error in '[^']*' Application\.''', weight = 0.95 },
 ]
 
 [[tech]]
@@ -48,6 +52,10 @@ signals = [
   # Set by Laravel out of the box, and by others that follow the
   # same convention.
   { where = "cookie", pattern = '^XSRF-TOKEN$', weight = 0.3 },
+  # What its API says of a route it does not have, then the page it
+  # shows a browser for any error.
+  { where = "error-page", pattern = '"message":\s*"The route [^"]* could not be found\."', weight = 0.9 },
+  { where = "error-page", pattern = '<div class="ml-4 text-lg [^"]*uppercase tracking-wider">', weight = 0.85 },
 ]
 
 [[tech]]
@@ -58,6 +66,12 @@ signals = [
   { where = "html", pattern = '''name=["']csrfmiddlewaretoken["']''', weight = 0.95 },
   { where = "cookie", pattern = '^django_language$', weight = 0.9 },
   { where = "cookie", pattern = '^csrftoken$', weight = 0.7 },
+  # The page it sends when a site has not made one of its own, the
+  # one it sends while being developed, and what Django REST
+  # framework answers.
+  { where = "error-page", pattern = '<h1>Not Found</h1><p>The requested resource was not found on this server\.</p>', weight = 0.85 },
+  { where = "error-page", pattern = 'seeing this error because you have <code>DEBUG = True</code>', weight = 0.99 },
+  { where = "error-page", pattern = '^\s*\{"detail":\s*"Not found\."\}\s*$', weight = 0.8 },
 ]
 
 [[tech]]
@@ -66,6 +80,10 @@ category = "backend"
 implies = ["Python"]
 signals = [
   { where = "header", name = "server", pattern = '^Werkzeug/', weight = 0.8 },
+  # Werkzeug's page for what it cannot find, as it long was and as it
+  # is now.
+  { where = "error-page", pattern = 'The requested URL was not found on the server\.\s+If you entered the URL manually please check your spelling and try again\.', weight = 0.85 },
+  { where = "error-page", pattern = '<html lang=en>\s*<head>\s*<meta charset=utf-8>\s*<title>\d{3} [^<]+</title>', weight = 0.8 },
 ]
 
 [[tech]]
@@ -86,6 +104,10 @@ signals = [
   { where = "cookie", pattern = '^_[a-z0-9_]+_session$', weight = 0.6 },
   # Rack's timing header: any Rack application may send it.
   { where = "header", name = "x-runtime", pattern = '^\d+\.\d+$', weight = 0.4 },
+  # The page a new application comes with, and what one made to be
+  # an API answers.
+  { where = "error-page", pattern = '''The page you were looking for doesn(?:'|&#39;|’)t exist''', weight = 0.9 },
+  { where = "error-page", pattern = '^\s*\{"status":\s*404,\s*"error":\s*"Not Found"\}\s*$', weight = 0.7 },
 ]
 
 [[tech]]
@@ -104,6 +126,8 @@ implies = ["Node.js"]
 signals = [
   { where = "header", name = "x-powered-by", pattern = '^Express$', weight = 0.99 },
   { where = "cookie", pattern = '^connect\.sid$', weight = 0.85 },
+  # What it answers when no route matches and nothing else was set up.
+  { where = "error-page", pattern = '<pre>Cannot (?:GET|HEAD) [^<]*</pre>', weight = 0.85 },
 ]
 
 [[tech]]
@@ -121,4 +145,105 @@ category = "backend"
 signals = [
   { where = "header", name = "x-powered-by", pattern = '\b(?:Servlet|JSP|JSF)\b', weight = 0.95 },
   { where = "cookie", pattern = '^JSESSIONID$', weight = 0.9 },
+]
+
+[[tech]]
+name = "Spring Boot"
+category = "backend"
+implies = ["Java"]
+signals = [
+  # Its page for an error nothing was written for, and the same as an
+  # API gets it.
+  { where = "error-page", pattern = '<h1>Whitelabel Error Page</h1>', weight = 0.95 },
+  { where = "error-page", pattern = '^\s*\{"timestamp":\s*(?:"[^"]+"|\d+),\s*(?:"path":\s*"[^"]*",\s*)?"status":\s*\d{3},\s*"error":\s*"[^"]+"', weight = 0.9 },
+]
+
+[[tech]]
+name = "FastAPI"
+category = "backend"
+implies = ["Python"]
+signals = [
+  # The whole of what it answers for a path it does not have. Django
+  # REST framework says nearly the same, with a full stop.
+  { where = "error-page", pattern = '^\s*\{"detail":\s*"Not Found"\}\s*$', weight = 0.8 },
+]
+
+[[tech]]
+name = "NestJS"
+category = "backend"
+implies = ["Node.js"]
+signals = [
+  { where = "error-page", pattern = '"message":\s*"Cannot (?:GET|HEAD) [^"]*",\s*"error":\s*"Not Found",\s*"statusCode":\s*404', weight = 0.9 },
+]
+
+[[tech]]
+name = "Fastify"
+category = "backend"
+implies = ["Node.js"]
+signals = [
+  { where = "error-page", pattern = '"message":\s*"Route (?:GET|HEAD):[^"]* not found",\s*"error":\s*"Not Found",\s*"statusCode":\s*404', weight = 0.95 },
+]
+
+[[tech]]
+name = "Symfony"
+category = "backend"
+implies = ["PHP"]
+signals = [
+  { where = "error-page", pattern = '<h1>Oops! An Error Occurred</h1>\s*<h2>The server returned a "\d{3} [^"]+"\.</h2>', weight = 0.9 },
+]
+
+[[tech]]
+name = "Tornado"
+category = "backend"
+implies = ["Python"]
+signals = [
+  { where = "header", name = "server", pattern = '^TornadoServer/(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+  { where = "error-page", pattern = '^<html><title>\d{3}: [^<]+</title><body>\d{3}: [^<]+</body></html>\s*$', weight = 0.95 },
+]
+
+[[tech]]
+name = "aiohttp"
+category = "backend"
+implies = ["Python"]
+signals = [
+  { where = "header", name = "server", pattern = '\baiohttp/(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+  # The whole of what it answers for a path it does not have.
+  { where = "error-page", pattern = '^404: Not Found\s*$', weight = 0.7 },
+]
+
+[[tech]]
+name = "Sinatra"
+category = "backend"
+implies = ["Ruby"]
+signals = [
+  # Shown while an application is being developed.
+  { where = "error-page", pattern = '''<h2>Sinatra doesn(?:'|&#39;|&rsquo;|’)t know this ditty\.</h2>''', weight = 0.99 },
+]
+
+[[tech]]
+name = "Rocket"
+category = "backend"
+signals = [
+  { where = "header", name = "server", pattern = '^Rocket$', weight = 0.95 },
+  { where = "error-page", pattern = '<small>Rocket</small>', weight = 0.95 },
+]
+
+[[tech]]
+name = "Go"
+category = "backend"
+signals = [
+  # The whole of what Go's own HTTP server answers for a path nothing
+  # handles. Proxies written in Go say the same for a host they do not
+  # know, so by itself this is no more than likely.
+  { where = "error-page", pattern = '^404 page not found\s*$', weight = 0.6 },
+]
+
+[[tech]]
+name = "Phoenix"
+category = "backend"
+signals = [
+  # The whole of what its API answers for a path it does not have.
+  { where = "error-page", pattern = '^\s*\{"errors":\s*\{"detail":\s*"Not Found"\}\}\s*$', weight = 0.8 },
+  # The session cookie of a new application, named after it.
+  { where = "cookie", pattern = '^_[a-z0-9_]+_key$', weight = 0.4 },
 ]

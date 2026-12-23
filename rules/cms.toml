@@ -11,6 +11,8 @@ signals = [
   { where = "header", name = "link", pattern = 'rel="https://api\.w\.org/"', weight = 0.95 },
   { where = "header", name = "x-pingback", pattern = '/xmlrpc\.php$', weight = 0.8 },
   { where = "cookie", pattern = '^wordpress_|^wp-settings-', weight = 0.95 },
+  # What its REST API answers for a path it has no route for.
+  { where = "error-page", pattern = '"code":\s*"rest_no_route"', weight = 0.95 },
 ]
 
 [[tech]]
@@ -73,4 +75,14 @@ category = "cms"
 signals = [
   { where = "meta", name = "generator", pattern = '^Webflow$', weight = 0.99 },
   { where = "html", pattern = '\sdata-wf-site="', weight = 0.95 },
+]
+
+[[tech]]
+name = "Strapi"
+category = "cms"
+implies = ["Node.js"]
+signals = [
+  { where = "header", name = "x-powered-by", pattern = '^Strapi\b', weight = 0.99 },
+  # The shape of every error its API answers with.
+  { where = "error-page", pattern = '^\s*\{"data":\s*null,\s*"error":\s*\{"status":\s*\d{3},\s*"name":\s*"\w+Error",\s*"message":', weight = 0.95 },
 ]

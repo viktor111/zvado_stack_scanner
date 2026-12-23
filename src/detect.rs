@@ -5,7 +5,7 @@ use serde::Serialize;
 
 use crate::page::Page;
 use crate::rules::{Category, Rules, Signal, Source};
-use crate::snapshot::{Script, Snapshot};
+use crate::snapshot::{Outcome, Probe, Script, Snapshot};
 use crate::text;
 
 /// Most confidence any amount of evidence adds up to. Everything here is
@@ -39,7 +39,7 @@ pub struct Detection {
 /// in three headers), so only the strongest counts. Matches of different
 /// kinds were produced by different parts of the site and corroborate each
 /// other.
-const KINDS: usize = 7;
+const KINDS: usize = 8;
 
 /// The kind that code is.
 const CODE: usize = 5;
@@ -53,6 +53,7 @@ fn kind(source: &Source) -> usize {
         Source::Script => 4,
         Source::ScriptBody => CODE,
         Source::CertIssuer => 6,
+        Source::ErrorPage => 7,
     }
 }
 
@@ -183,10 +184,13 @@ fn either<const N: usize>(chances: [f64; N]) -> f64 {
 
 /// A snapshot laid out the way the rules look at it.
 struct Facts<'a> {
-    /// Headers of every response, redirects included.
-    headers: Vec<(&'a str, &'a str)>,
-    /// Names of the cookies set by any response.
-    cookies: Vec<&'a str>,
+    /// Headers of every response, redirects included, each with where it
+    /// was seen if that was not on the way to the page.
+    headers: Vec<(&'a str, &'a str, Seen)>,
+    /// Names of the cookies set by any response, each with where.
+    cookies: Vec<(&'a str, Seen)>,
+    /// What came with an error status, each with where.
+    errors: Vec<(&'a str, Seen)>,
     html: &'a str,
     /// The page's `<meta>` tags, the addresses of its scripts, and the code
     /// written into it.
@@ -198,23 +202,40 @@ struct Facts<'a> {
 
 impl<'a> Facts<'a> {
     fn of(snapshot: &'a Snapshot) -> Self {
-        let headers: Vec<(&str, &str)> = snapshot
-            .hops
-            .iter()
-            .flat_map(|hop| &hop.headers)
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-            .collect();
+        // The page first, so that what shows there is quoted from there.
+        let mut answers = vec![(snapshot, Seen::default())];
+        for probe in snapshot.probes.iter().flatten() {
+            if let Outcome::Answered(answer) = &probe.outcome {
+                answers.push((answer, Seen::at(probe)));
+            }
+        }
+
+        let mut headers = Vec::new();
+        let mut errors = Vec::new();
+        for (answer, seen) in &answers {
+            headers.extend(
+                answer
+                    .hops
+                    .iter()
+                    .flat_map(|hop| &hop.headers)
+                    .map(|(name, value)| (name.as_str(), value.as_str(), seen.clone())),
+            );
+            if answer.page().status >= 400 && !answer.body.is_empty() {
+                errors.push((answer.body.as_str(), seen.clone()));
+            }
+        }
         let cookies = headers
             .iter()
-            .filter(|(name, _)| *name == "set-cookie")
-            .filter_map(|(_, value)| {
+            .filter(|(name, _, _)| *name == "set-cookie")
+            .filter_map(|(_, value, seen)| {
                 let name = value.split(['=', ';']).next()?.trim();
-                (!name.is_empty()).then_some(name)
+                (!name.is_empty()).then_some((name, seen.clone()))
             })
             .collect();
         Facts {
             headers,
             cookies,
+            errors,
             html: &snapshot.body,
             page: Page::parse(&snapshot.body),
             scripts: &snapshot.scripts,
@@ -264,15 +285,22 @@ impl<'a> Facts<'a> {
 
         match &signal.source {
             Source::Header(wanted) => {
-                for (name, value) in &self.headers {
+                for (name, value, seen) in &self.headers {
                     if name == wanted {
-                        consider(value, &|_| format!("header {name}: {}", quote(value)));
+                        consider(value, &|_| format!("header {name}: {}{seen}", quote(value)));
                     }
                 }
             }
             Source::Cookie => {
-                for name in &self.cookies {
-                    consider(name, &|_| format!("cookie {}", quote(name)));
+                for (name, seen) in &self.cookies {
+                    consider(name, &|_| format!("cookie {}{seen}", quote(name)));
+                }
+            }
+            Source::ErrorPage => {
+                for (body, seen) in &self.errors {
+                    consider(body, &|matched| {
+                        format!("error page {}{seen}", quote(matched))
+                    });
                 }
             }
             Source::Html => consider(self.html, &|matched| format!("html {}", quote(matched))),
@@ -314,6 +342,30 @@ impl<'a> Facts<'a> {
     }
 }
 
+/// Where a fact was seen, when that was not on the way to the page: in the
+/// answer to a request for a page that is not there. It is written after the
+/// evidence, in brackets.
+#[derive(Debug, Clone, Default)]
+struct Seen(Option<String>);
+
+impl Seen {
+    fn at(probe: &Probe) -> Self {
+        Seen(Some(match &probe.under {
+            Some(under) => format!("missing page under {}", quote(under)),
+            None => "missing page".to_string(),
+        }))
+    }
+}
+
+impl std::fmt::Display for Seen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match &self.0 {
+            Some(place) => write!(f, " ({place})"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// The file a script's address ends in, which is the name a reader knows it
 /// by.
 pub fn file_name(address: &str) -> String {
@@ -347,7 +399,7 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
-    use crate::testing::{page, script, snapshot};
+    use crate::testing::{page, probe, script, snapshot};
 
     /// A small rule set for trying the arithmetic on round numbers.
     static RULES: LazyLock<Rules> = LazyLock::new(|| {
@@ -361,6 +413,7 @@ mod tests {
               { where = "header", name = "server", pattern = '^widget(?:/(?<version>.+))?', weight = 0.8 },
               { where = "cookie", pattern = '^widget_session$', weight = 0.5 },
               { where = "html", pattern = 'widget\.js', weight = 0.5 },
+              { where = "error-page", pattern = 'Widget cannot find (?<version>\S+)?', weight = 0.5 },
             ]
 
             [[tech]]
@@ -833,6 +886,406 @@ mod tests {
 
     /// What is detected on a page whose scripts, by address and code, are
     /// `scripts`.
+    /// What `body` shows when it comes with the status `status`.
+    fn answered(status: u16, body: &str) -> Vec<Detection> {
+        let mut visit = snapshot(&[("content-type", "text/html")], body);
+        visit.hops[0].status = status;
+        detect(&Rules::built_in(), &visit)
+    }
+
+    #[test]
+    fn an_error_page_is_what_came_with_an_error_status() {
+        let refusal = "<p>Widget cannot find it</p>";
+        let mut visit = snapshot(&[], refusal);
+
+        // A page that loaded may say anything: it may be about the widget.
+        assert!(detect(&RULES, &visit).is_empty());
+
+        for status in [400, 403, 404, 500, 503] {
+            visit.hops[0].status = status;
+            let detections = detect(&RULES, &visit);
+            let widget = found(&detections, "Widget");
+            assert_eq!(widget.confidence, 50, "{status}");
+            assert_eq!(widget.evidence, ["error page Widget cannot find it</p>"]);
+        }
+        // A redirect is no error.
+        visit.hops[0].status = 302;
+        assert!(detect(&RULES, &visit).is_empty());
+    }
+
+    #[test]
+    fn an_error_page_counts_beside_the_other_kinds_of_evidence() {
+        let mut visit = snapshot(&[("x-widget", "1")], "Widget cannot find 2.5.1");
+        visit.hops[0].status = 404;
+
+        let detections = detect(&RULES, &visit);
+
+        let widget = found(&detections, "Widget");
+        // 1 - 0.5 * 0.5
+        assert_eq!(widget.confidence, 75);
+        assert_eq!(widget.version.as_deref(), Some("2.5.1"));
+    }
+
+    #[test]
+    fn what_a_missing_page_shows_counts_with_where_it_was_seen() {
+        let mut visit = snapshot(&[("content-type", "text/html")], "<p>hello</p>");
+        visit.probes = Some(vec![
+            probe(
+                None,
+                404,
+                &[
+                    ("x-widget", "1"),
+                    ("set-cookie", "widget_session=abc; Path=/"),
+                ],
+                "plain",
+            ),
+            probe(
+                Some("/api"),
+                404,
+                &[("server", "widget/3.1")],
+                "Widget cannot find it",
+            ),
+        ]);
+
+        let detections = detect(&RULES, &visit);
+
+        let widget = found(&detections, "Widget");
+        // Header 0.8, cookie 0.5 and error page 0.5, each a kind of its own.
+        assert_eq!(widget.confidence, 95);
+        assert_eq!(widget.version.as_deref(), Some("3.1"));
+        assert_eq!(
+            widget.evidence,
+            [
+                "header server: widget/3.1 (missing page under /api)",
+                "header x-widget: 1 (missing page)",
+                "cookie widget_session (missing page)",
+                "error page Widget cannot find it (missing page under /api)",
+            ]
+        );
+    }
+
+    #[test]
+    fn what_the_page_shows_is_quoted_from_the_page() {
+        let mut visit = snapshot(&[("x-widget", "1")], "<p>hello</p>");
+        visit.probes = Some(vec![probe(None, 404, &[("x-widget", "1")], "")]);
+
+        let detections = detect(&RULES, &visit);
+
+        assert_eq!(
+            found(&detections, "Widget").evidence,
+            ["header x-widget: 1"]
+        );
+    }
+
+    #[test]
+    fn a_missing_page_answered_with_a_page_is_not_an_error_page() {
+        // A site that answers everything with its application.
+        let mut visit = snapshot(&[], "<p>hello</p>");
+        visit.probes = Some(vec![probe(
+            None,
+            200,
+            &[("x-kit", "1")],
+            "Widget cannot find it",
+        )]);
+
+        let detections = detect(&RULES, &visit);
+
+        // What came with it still counts.
+        assert_eq!(names(&detections), ["Kit", "Engine", "Language"]);
+    }
+
+    #[test]
+    fn a_missing_page_is_read_as_an_error_page_and_not_as_the_page() {
+        let mut visit = snapshot(&[], "<p>hello</p>");
+        visit.probes = Some(vec![probe(
+            None,
+            404,
+            &[],
+            "<script src=widget.js></script>",
+        )]);
+        assert!(detect(&RULES, &visit).is_empty());
+    }
+
+    #[test]
+    fn a_request_that_was_not_answered_shows_nothing() {
+        let mut visit = snapshot(&[], "<p>hello</p>");
+        let mut unanswered = probe(Some("/api"), 404, &[("x-widget", "1")], "");
+        unanswered.outcome = Outcome::Failed("timed out after 10s".into());
+        visit.probes = Some(vec![unanswered]);
+        assert!(detect(&RULES, &visit).is_empty());
+    }
+
+    #[test]
+    fn frameworks_are_recognised_by_how_they_refuse() {
+        let cases: &[(&str, &str)] = &[
+            // Express, by its last resort.
+            (
+                "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Error</title>\n</head>\n<body>\n<pre>Cannot GET /zss-missing-page</pre>\n</body>\n</html>\n",
+                "Express",
+            ),
+            (
+                r#"{"message":"Cannot GET /api/zss-missing-page","error":"Not Found","statusCode":404}"#,
+                "NestJS",
+            ),
+            (
+                r#"{"message":"Route GET:/api/zss-missing-page not found","error":"Not Found","statusCode":404}"#,
+                "Fastify",
+            ),
+            (
+                "\n<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Not Found</title>\n</head>\n<body>\n  <h1>Not Found</h1><p>The requested resource was not found on this server.</p>\n</body>\n</html>\n",
+                "Django",
+            ),
+            (
+                "<p>You’re seeing this error because you have <code>DEBUG = True</code> in your Django settings file.</p>",
+                "Django",
+            ),
+            (r#"{"detail":"Not found."}"#, "Django"),
+            (r#"{"detail":"Not Found"}"#, "FastAPI"),
+            // Werkzeug, as it has long been and as it is now.
+            (
+                "<!doctype html>\n<html lang=en>\n<title>404 Not Found</title>\n<h1>Not Found</h1>\n<p>The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again.</p>\n",
+                "Flask",
+            ),
+            (
+                "<!doctype html>\n<html lang=en>\n<head>\n<meta charset=utf-8>\n<title>404 Not Found</title>\n</head>\n<body>\n<h1>404 Not Found</h1>\nThe requested resource does not exist.\n</body>\n</html>\n",
+                "Flask",
+            ),
+            (
+                "<title>The page you were looking for doesn't exist (404 Not Found)</title>",
+                "Ruby on Rails",
+            ),
+            (
+                "<h1>The page you were looking for doesn&#39;t exist.</h1>",
+                "Ruby on Rails",
+            ),
+            (r#"{"status":404,"error":"Not Found"}"#, "Ruby on Rails"),
+            (
+                r#"{"message": "The route api\/zss-missing-page could not be found."}"#,
+                "Laravel",
+            ),
+            (
+                "<div class=\"ml-4 text-lg text-gray-500 uppercase tracking-wider\">\n                        Not Found                    </div>",
+                "Laravel",
+            ),
+            (
+                "<div class=\"ml-4 text-lg dark:text-gray-300 text-gray-700 uppercase tracking-wider\">\n Not Found </div>",
+                "Laravel",
+            ),
+            (
+                "<h1>Oops! An Error Occurred</h1>\n    <h2>The server returned a \"404 Not Found\".</h2>",
+                "Symfony",
+            ),
+            (
+                "<html><body><h1>Whitelabel Error Page</h1><p>This application has no explicit mapping for /error, so you are seeing this as a fallback.</p>",
+                "Spring Boot",
+            ),
+            (
+                r#"{"timestamp":"2026-12-23T18:05:11.123+00:00","status":404,"error":"Not Found","path":"/api/zss-missing-page"}"#,
+                "Spring Boot",
+            ),
+            (
+                r#"{"timestamp":1766513111123,"status":404,"error":"Not Found","message":"No message available","path":"/zss-missing-page"}"#,
+                "Spring Boot",
+            ),
+            (
+                r#"{"timestamp":"2026-12-23T18:05:11.123+00:00","path":"/zss-missing-page","status":404,"error":"Not Found","requestId":"3f2a91c3-1"}"#,
+                "Spring Boot",
+            ),
+            (
+                r#"{"type":"https://tools.ietf.org/html/rfc9110#section-15.5.5","title":"Not Found","status":404,"traceId":"00-84c1fd4063c38d9f3900d06e56542d48-85d1d4-00"}"#,
+                "ASP.NET Core",
+            ),
+            (
+                "<h1>Server Error in '/' Application.</h1><h2><i>The resource cannot be found.</i></h2><b>Version Information:</b>&nbsp;Microsoft .NET Framework Version:4.0.30319; ASP.NET Version:4.8.4718.0",
+                "ASP.NET 4.8.4718",
+            ),
+            (
+                "<html><title>404: Not Found</title><body>404: Not Found</body></html>",
+                "Tornado",
+            ),
+            ("404: Not Found", "aiohttp"),
+            ("<h2>Sinatra doesn’t know this ditty.</h2>", "Sinatra"),
+            (
+                "<div role=\"contentinfo\" align=\"center\">\n        <small>Rocket</small>\n    </div>",
+                "Rocket",
+            ),
+            ("404 page not found\n", "Go"),
+            (r#"{"errors":{"detail":"Not Found"}}"#, "Phoenix"),
+            (
+                r#"{"data":null,"error":{"status":404,"name":"NotFoundError","message":"Not Found","details":{}}}"#,
+                "Strapi",
+            ),
+            (
+                r#"{"code":"rest_no_route","message":"No route was found matching the URL and request method.","data":{"status":404}}"#,
+                "WordPress",
+            ),
+            (
+                r#"<h1 class="next-error-h1" style="display:inline-block">404</h1><h2>This page could not be found.</h2>"#,
+                "Next.js",
+            ),
+        ];
+        for (body, expected) in cases {
+            let detections = answered(404, body);
+            let found = summary(&detections);
+            assert!(
+                found.contains(&expected.to_string()),
+                "{expected} is not among {found:?} for: {body}"
+            );
+            // And not when the same text is on a page that loaded.
+            let loaded = summary(&answered(200, body));
+            assert!(
+                !loaded.contains(&expected.to_string()),
+                "{expected} from a page that says: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn servers_and_hosts_are_recognised_by_how_they_refuse() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.25.3</center>\r\n</body>\r\n</html>\r\n",
+                &["nginx 1.25.3"],
+            ),
+            (
+                "<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx</center>",
+                &["nginx"],
+            ),
+            (
+                "<center><h1>404 Not Found</h1></center>\r\n<hr><center>openresty/1.21.4.1</center>",
+                // Which is nginx with more built in.
+                &["OpenResty 1.21.4.1", "nginx"],
+            ),
+            (
+                "<h1>Not Found</h1>\n<p>The requested URL was not found on this server.</p>\n<hr>\n<address>Apache/2.4.57 (Debian) Server at site.test Port 443</address>",
+                &["Apache 2.4.57"],
+            ),
+            (
+                "<h1>Not Found</h1>\n<p>The requested URL /zss-missing-page was not found on this server.</p>",
+                &["Apache"],
+            ),
+            (
+                "<h1>HTTP Status 404 – Not Found</h1><hr class=\"line\" /><h3>Apache Tomcat/10.1.19</h3>",
+                &["Java", "Tomcat 10.1.19"],
+            ),
+            (
+                "<h1>HTTP Status 404 – Not Found</h1></body></html>",
+                &["Java", "Tomcat"],
+            ),
+            (
+                "<hr/><a href=\"https://jetty.org/\">Powered by Jetty:// 12.0.16</a><hr/>",
+                &["Java", "Jetty 12.0.16"],
+            ),
+            (
+                "<title>IIS 10.0 Detailed Error - 404.0 - Not Found</title>",
+                &["IIS 10.0"],
+            ),
+            (
+                "<h2>404 - File or directory not found.</h2>\n  <h3>The resource you are looking for might have been removed, had its name changed, or is temporarily unavailable.</h3>",
+                &["IIS"],
+            ),
+            (
+                "<div style=\"color:#f0f0f0;\">Proudly powered by  <a href=\"http://www.litespeedtech.com/error-page\">LiteSpeed Web Server</a></div>",
+                &["LiteSpeed"],
+            ),
+            (
+                "<h1>Error 503 Backend fetch failed</h1>\n<p>Backend fetch failed</p>\n<h3>Guru Meditation:</h3>\n<p>XID: 32770</p>\n<hr>\n<p>Varnish cache server</p>",
+                &["Varnish"],
+            ),
+            (
+                r#"{"message":"no Route matched with those values"}"#,
+                &["Kong"],
+            ),
+            (
+                "The page could not be found\n\nNOT_FOUND\n\ncdg1::x7kq2-1766513111123-4f2a91c3d7e8\n",
+                &["Vercel"],
+            ),
+            (
+                "<p>Looks like you've followed a broken link or entered a URL that doesn't exist on this site.</p>",
+                &["Netlify"],
+            ),
+            (
+                "<title>Page not found &middot; GitHub Pages</title>",
+                &["GitHub Pages"],
+            ),
+            (r#"{"message":"Missing Authentication Token"}"#, &["AWS"]),
+            (
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>AccessDenied</Code><Message>Access Denied</Message><RequestId>4F2A91C3D7E8</RequestId><HostId>x7kq2+abc/def=</HostId></Error>",
+                &["AWS"],
+            ),
+            (
+                "<h1>404 Not Found</h1>\n<ul>\n<li>Code: NoSuchKey</li>\n<li>Message: The specified key does not exist.</li>\n<li>Key: zss-missing-page</li>\n<li>RequestId: 4F2A91C3D7E8</li>\n<li>HostId: x7kq2</li>\n</ul>",
+                &["AWS"],
+            ),
+            (
+                "<iframe src=\"//www.herokucdn.com/error-pages/no-such-app.html\"></iframe>",
+                &["Heroku"],
+            ),
+            ("<title>Error 404 (Not Found)!!1</title>", &["Google Cloud"]),
+            (
+                "<HR noshade size=\"1px\">\nGenerated by cloudfront (CloudFront)\nRequest ID: abc",
+                &["AWS", "CloudFront"],
+            ),
+            (
+                "<H1>Access Denied</H1>\n \nYou don't have permission to access \"http&#58;&#47;&#47;site&#46;test&#47;\" on this server.<P>\nReference&#32;&#35;18&#46;4f2a91c3&#46;1766513111&#46;d7e8",
+                &["Akamai"],
+            ),
+            (
+                "<title>Attention Required! | Cloudflare</title>",
+                &["Cloudflare"],
+            ),
+            (
+                "<title>Just a moment...</title><script src=\"/cdn-cgi/challenge-platform/h/b/orchestrate/chl_page/v1\"></script>",
+                &["Cloudflare"],
+            ),
+            ("Fastly error: unknown domain: site.test.", &["Fastly"]),
+        ];
+        for (body, expected) in cases {
+            let detections = answered(404, body);
+            assert_eq!(summary(&detections), *expected, "{body}");
+            assert!(summary(&answered(200, body)).is_empty(), "{body}");
+        }
+    }
+
+    #[test]
+    fn one_refusal_is_not_taken_for_another() {
+        // Each of these is close to what something else says.
+        for (body, wrong) in [
+            (r#"{"detail":"Not found."}"#, "FastAPI"),
+            (r#"{"detail":"Not Found"}"#, "Django"),
+            (r#"{"detail":"Not Found","more":1}"#, "FastAPI"),
+            (
+                r#"{"message":"Cannot GET /x","error":"Not Found","statusCode":404}"#,
+                "Express",
+            ),
+            ("Cannot GET /zss-missing-page", "Express"),
+            ("<h3>Apache Tomcat/10.1.19</h3>", "Apache"),
+            ("<hr><center>nginx</center>", "OpenResty"),
+            (
+                "<p>The requested URL was not found on this server.</p>",
+                "Flask",
+            ),
+            (
+                "<p>The requested URL was not found on the server. If you entered the URL manually please check your spelling and try again.</p>",
+                "Apache",
+            ),
+            ("<p>404 page not found, sorry</p>", "Go"),
+            (
+                r#"{"status":404,"error":"Not Found","path":"/x"}"#,
+                "Ruby on Rails",
+            ),
+            (r#"{"status":404,"error":"Not Found"}"#, "Spring Boot"),
+            ("<p>error 404: Not Found</p>", "aiohttp"),
+            (
+                "<html><title>404: Not Found</title><body>404: Not Found</body></html>",
+                "aiohttp",
+            ),
+        ] {
+            let detections = answered(404, body);
+            assert!(!names(&detections).contains(&wrong), "{wrong} from: {body}");
+        }
+    }
+
     fn coded(scripts: &[(&str, &str)], body: &str) -> Vec<Detection> {
         let mut visit = snapshot(&[("content-type", "text/html")], body);
         visit.scripts = scripts

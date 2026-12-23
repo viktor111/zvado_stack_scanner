@@ -6,7 +6,7 @@
 //! rather than by its length.
 
 use crate::detect::Detection;
-use crate::scan::{Report, ScriptsRead, status_line};
+use crate::scan::{Probed, Report, ScriptsRead, status_line};
 use crate::text::{clean, pad, shorten_middle, truncate, width, wrap};
 
 const MIN_CARD_WIDTH: usize = 40;
@@ -225,6 +225,14 @@ fn card_rows(report: &Report, inner: usize, explain: bool) -> Vec<Row> {
         rows.push(row("", vec![span(&answer, paint)]));
     }
 
+    for (line, text) in probe_lines(report.probes.as_deref().unwrap_or_default())
+        .iter()
+        .enumerate()
+    {
+        let label = if line == 0 { "Deep" } else { "" };
+        rows.extend(wrapped_rows(label, text, room, Paint::Dim));
+    }
+
     // One set of columns for the whole card, so that the bars line up from
     // the site's own technologies to those of the hosts it led to.
     let followed = report.followed();
@@ -266,6 +274,9 @@ fn card_rows(report: &Report, inner: usize, explain: bool) -> Vec<Row> {
                     let elsewhere = shorten_middle(&clean(elsewhere), room - SENT.len());
                     rows.push(row("", vec![dim(&format!("{SENT}{elsewhere}"))]));
                 }
+                for text in probe_lines(api.probes.as_deref().unwrap_or_default()) {
+                    rows.extend(wrapped_rows("", &text, room, Paint::Dim));
+                }
                 technology_rows(&mut rows, &api.technologies, &columns, explain);
             }
             (None, None) => rows.push(row("", vec![dim(&named)])),
@@ -288,6 +299,29 @@ fn card_rows(report: &Report, inner: usize, explain: bool) -> Vec<Row> {
         rows.extend(wrapped_rows("Note", note, room, Paint::Plain));
     }
     rows
+}
+
+/// How each request for a page that is not there was answered, one line
+/// for each.
+fn probe_lines(probes: &[Probed]) -> Vec<String> {
+    probes
+        .iter()
+        .map(|probe| {
+            let what = match &probe.under {
+                Some(under) => format!("one under {under}"),
+                None => "a missing page".to_string(),
+            };
+            let mut line = match (&probe.error, probe.status) {
+                (Some(error), _) => format!("no answer for {what}: {error}"),
+                (None, Some(status)) => format!("{} for {what}", status_line(status)),
+                (None, None) => format!("nothing for {what}"),
+            };
+            if let Some(named_in) = &probe.named_in {
+                line.push_str(&format!(", named in {named_in}"));
+            }
+            line
+        })
+        .collect()
 }
 
 /// The rows that list `technologies`, each category named once, or the row
@@ -1451,6 +1485,158 @@ other.test                       CDN       Cloudflare             99%
         ] {
             assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
         }
+    }
+
+    fn asked(under: Option<&str>, named_in: Option<&str>, status: u16) -> Probed {
+        Probed {
+            url: format!("https://site.test{}/zss-missing-page", under.unwrap_or("")),
+            under: under.map(str::to_string),
+            named_in: named_in.map(str::to_string),
+            status: Some(status),
+            error: None,
+        }
+    }
+
+    /// The site of `a_stack`, asked for pages that are not there.
+    fn a_stack_dug_into() -> Report {
+        let mut report = a_stack();
+        report.probes = Some(vec![
+            asked(None, None, 404),
+            asked(Some("/graphql"), Some("main-4f2a91.js"), 400),
+            Probed {
+                status: None,
+                error: Some("timed out after 10s (--timeout allows more)".into()),
+                ..asked(Some("/api"), None, 0)
+            },
+        ]);
+        report
+    }
+
+    #[test]
+    fn card_says_how_the_missing_pages_were_answered() {
+        let text = card_text(a_stack_dug_into(), 60, PLAIN);
+
+        assert_eq!(
+            text[..8],
+            [
+                "Page      https://site.test/",
+                "          200 OK",
+                "Deep      404 Not Found for a missing page",
+                "          400 Bad Request for one under /graphql, named",
+                "          in main-4f2a91.js",
+                "          no answer for one under /api: timed out after",
+                "          10s (--timeout allows more)",
+                "Frontend  React 18.2.0  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  96%",
+            ]
+        );
+        // And nothing, when they were not asked for.
+        let text = card_text(a_stack(), 60, PLAIN);
+        assert!(
+            !text.iter().any(|line| line.starts_with("Deep")),
+            "{text:#?}"
+        );
+    }
+
+    #[test]
+    fn card_says_how_a_followed_host_answered_a_missing_page() {
+        let mut report = a_stack();
+        report.apis = Some(vec![Api {
+            status: Some(301),
+            redirects_to: Some("https://docs.site.test/".into()),
+            probes: Some(vec![asked(None, None, 404)]),
+            ..api(
+                "https://api.site.test/",
+                "the page",
+                vec![detection("Fastify", Backend, None, 95)],
+            )
+        }]);
+
+        let text = card_text(report, 60, PLAIN);
+
+        assert_eq!(
+            text[6..],
+            [
+                "API       https://api.site.test/",
+                "          301 Moved Permanently, named in the page",
+                "          sent on to https://docs.site.test/",
+                "          404 Not Found for a missing page",
+                "Backend   Fastify       ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  95%",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_with_missing_pages_fits_any_width() {
+        let mut report = a_stack_with_apis();
+        report.probes = a_stack_dug_into().probes;
+        report.apis.as_mut().unwrap()[0].probes = Some(vec![asked(None, None, 404)]);
+
+        for columns in [MIN_CARD_WIDTH, 44, 60, 80, MAX_CARD_WIDTH] {
+            for style in [PLAIN, EXPLAINED] {
+                let lines = card_lines(report.clone(), columns, style);
+                assert_card_is_rectangular(&lines, columns);
+            }
+        }
+    }
+
+    #[test]
+    fn table_leaves_the_missing_pages_to_what_they_showed() {
+        // A table lists technologies, and the evidence says where each was
+        // seen.
+        assert_eq!(
+            table(&[a_stack_dug_into()], PLAIN),
+            table(&[a_stack()], PLAIN)
+        );
+    }
+
+    #[test]
+    fn json_holds_how_the_missing_pages_were_answered() {
+        let mut report = a_stack_dug_into();
+        report.apis = Some(vec![Api {
+            probes: Some(vec![asked(None, None, 404)]),
+            ..api("https://api.site.test/", "the page", Vec::new())
+        }]);
+
+        let out = json(&[report, a_stack()]);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        let probes = &parsed[0]["probes"];
+        assert_eq!(probes.as_array().unwrap().len(), 3);
+        assert_eq!(
+            probes[1],
+            serde_json::json!({
+                "url": "https://site.test/graphql/zss-missing-page",
+                "under": "/graphql",
+                "named_in": "main-4f2a91.js",
+                "status": 400,
+                "error": null,
+            })
+        );
+        assert_eq!(probes[0]["under"], serde_json::Value::Null);
+        assert_eq!(
+            probes[2]["error"],
+            "timed out after 10s (--timeout allows more)"
+        );
+        assert_eq!(parsed[0]["apis"][0]["probes"][0]["status"], 404);
+        // Not asked for is not the same as nothing asked.
+        assert_eq!(parsed[1]["probes"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn text_about_a_missing_page_cannot_act_on_the_terminal() {
+        let mut report = a_stack();
+        report.probes = Some(vec![
+            asked(Some("/api\x1b[2J"), Some("a\x1b[31m.js"), 404),
+            Probed {
+                status: None,
+                error: Some("refused\x1b]0;title\x07".into()),
+                ..asked(None, None, 0)
+            },
+        ]);
+
+        let out = cards(std::slice::from_ref(&report), 60, EXPLAINED);
+
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
     }
 
     #[test]
