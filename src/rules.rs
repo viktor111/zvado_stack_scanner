@@ -135,6 +135,8 @@ pub struct Tech {
 #[derive(Debug)]
 pub struct Rules {
     techs: Vec<Tech>,
+    /// The places of the technologies, each before those it implies.
+    order: Vec<usize>,
 }
 
 impl Rules {
@@ -199,71 +201,79 @@ impl Rules {
                     .with_context(|| format!("{file}: technology {name:?}"))
             })
             .collect::<Result<Vec<Tech>>>()?;
-        let rules = Rules { techs };
-        rules.check_implications()?;
-        Ok(rules)
+        let order = implications_in_order(&techs)?;
+        Ok(Rules { techs, order })
     }
 
     pub fn techs(&self) -> &[Tech] {
         &self.techs
     }
 
-    /// Fails if a technology implies itself by way of others. Detection
-    /// passes confidence along implications until nothing changes, which
-    /// has to come to an end.
-    ///
-    /// Each technology is gone into once, however many others lead to it,
-    /// and the way to it is kept as a list and not as calls inside calls:
-    /// a file may chain more technologies than there is stack to call
-    /// through, and may lead to each in more ways than can be walked.
-    fn check_implications(&self) -> Result<()> {
-        #[derive(Clone, Copy, PartialEq)]
-        enum Seen {
-            No,
-            OnTheWay,
-            Through,
+    /// The places of the technologies, each before those it implies: the
+    /// order in which what one lends to another can be passed on in one go.
+    pub fn in_order(&self) -> &[usize] {
+        &self.order
+    }
+}
+
+/// The places of `techs`, each before those it implies. Fails if a
+/// technology implies itself by way of others: detection passes confidence
+/// along implications, which has to come to an end.
+///
+/// Each technology is gone into once, however many others lead to it, and
+/// the way to it is kept as a list and not as calls inside calls: a file
+/// may chain more technologies than there is stack to call through, and
+/// may lead to each in more ways than can be walked.
+fn implications_in_order(techs: &[Tech]) -> Result<Vec<usize>> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Seen {
+        No,
+        OnTheWay,
+        Through,
+    }
+    let mut seen = vec![Seen::No; techs.len()];
+    // Each technology after everything it implies, as the search leaves it.
+    let mut left = Vec::with_capacity(techs.len());
+    for start in 0..techs.len() {
+        if seen[start] != Seen::No {
+            continue;
         }
-        let techs = &self.techs;
-        let mut seen = vec![Seen::No; techs.len()];
-        for start in 0..techs.len() {
-            if seen[start] != Seen::No {
+        // The way from `start` to where the search is, with how many of
+        // each technology's implications have been followed.
+        let mut way = vec![(start, 0)];
+        seen[start] = Seen::OnTheWay;
+        while let Some((at, followed)) = way.last_mut() {
+            let Some(&implied) = techs[*at].implies.get(*followed) else {
+                seen[*at] = Seen::Through;
+                left.push(*at);
+                way.pop();
                 continue;
-            }
-            // The way from `start` to where the search is, with how many
-            // of each technology's implications have been followed.
-            let mut way = vec![(start, 0)];
-            seen[start] = Seen::OnTheWay;
-            while let Some((at, followed)) = way.last_mut() {
-                let Some(&implied) = techs[*at].implies.get(*followed) else {
-                    seen[*at] = Seen::Through;
-                    way.pop();
-                    continue;
-                };
-                *followed += 1;
-                match seen[implied] {
-                    Seen::Through => {}
-                    Seen::No => {
-                        seen[implied] = Seen::OnTheWay;
-                        way.push((implied, 0));
-                    }
-                    Seen::OnTheWay => {
-                        let circle: Vec<&str> = way
-                            .iter()
-                            .map(|(place, _)| *place)
-                            .skip_while(|place| *place != implied)
-                            .chain([implied])
-                            .map(|place| techs[place].name.as_str())
-                            .collect();
-                        bail!(
-                            "technologies imply each other in a circle: {}",
-                            circle.join(" → ")
-                        );
-                    }
+            };
+            *followed += 1;
+            match seen[implied] {
+                Seen::Through => {}
+                Seen::No => {
+                    seen[implied] = Seen::OnTheWay;
+                    way.push((implied, 0));
+                }
+                Seen::OnTheWay => {
+                    let circle: Vec<&str> = way
+                        .iter()
+                        .map(|(place, _)| *place)
+                        .skip_while(|place| *place != implied)
+                        .chain([implied])
+                        .map(|place| techs[place].name.as_str())
+                        .collect();
+                    bail!(
+                        "technologies imply each other in a circle: {}",
+                        circle.join(" → ")
+                    );
                 }
             }
         }
-        Ok(())
     }
+    left.reverse();
+    Ok(left)
 }
 
 /// Memory that the patterns of all the rules may take together, once they
@@ -931,6 +941,30 @@ mod tests {
             .collect();
         let rules = Rules::with([("own.toml", matching(&ordinary).as_str())]).unwrap();
         assert_eq!(named(&rules, "A").signals.len(), 400);
+    }
+
+    #[test]
+    fn every_technology_comes_before_what_it_implies() {
+        fn holds(rules: &Rules) {
+            let order = rules.in_order();
+            let mut sorted = order.to_vec();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..rules.techs().len()).collect::<Vec<_>>());
+            let place = |tech: usize| order.iter().position(|at| *at == tech).unwrap();
+            for (tech, written) in rules.techs().iter().enumerate() {
+                for &implied in &written.implies {
+                    assert!(
+                        place(tech) < place(implied),
+                        "{} is after {}, which it implies",
+                        written.name,
+                        rules.techs()[implied].name
+                    );
+                }
+            }
+        }
+        holds(&Rules::built_in());
+        // Written from last to first, and implied in more ways than one.
+        holds(&load(&implying(40, |at| (0..at).rev().take(3).collect())).unwrap());
     }
 
     #[test]

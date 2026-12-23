@@ -316,7 +316,8 @@ followed as well.
   `something.github.io` is on GitHub Pages.
 - A platform on another's servers hides the other: Netlify and Heroku run on
   Amazon's, which shows in what their addresses are called, and a site on
-  either is listed as that and not as AWS.
+  either is listed as that and not as AWS, unless more points to Amazon than
+  to the platform.
 - It costs no time to speak of. The questions are asked while the scripts are
   read, and each has a few seconds of its own to be answered. A scan of the
   139 sites zss is tried on took 21 seconds with them and 21 without.
@@ -383,8 +384,10 @@ React templates start from but others use too, is worth 35%.
 - A technology **implies** others: Next.js means React, WordPress means PHP.
   What is implied is at least as likely as what implies it.
 - A technology can **take over** evidence it explains better. ASP.NET Core
-  behind IIS sends headers that say only "ASP.NET"; when ASP.NET Core is the
-  likelier of the two, ASP.NET is not listed beside it.
+  behind IIS sends headers that say only "ASP.NET"; when ASP.NET Core is at
+  least as likely as ASP.NET, in the whole percent that are shown, ASP.NET is
+  not listed beside it. Nothing counts as implied by a technology that was
+  taken over.
 - Nothing reaches 100%.
 
 Technologies below `--min-confidence` are left out, and the card says how many
@@ -440,7 +443,7 @@ signals = [
 | `name` | What the technology is called in the results |
 | `category` | `frontend`, `backend`, `cms`, `generator`, `build`, `server`, `hosting` or `cdn` |
 | `implies` | Technologies in use wherever this one is. Optional |
-| `excludes` | Technologies whose evidence this one explains better; each is dropped when this one is at least as likely. Optional |
+| `excludes` | Technologies whose evidence this one explains better; each is dropped when this one is at least as likely, in the whole percent that are shown, and then implies nothing either. Two may exclude each other: the likelier stays, and of two as likely as each other, the one written first. Optional |
 | `signals` | The observations that point to it. A technology without any can only be implied |
 
 Each signal says where to look, what for, and how much finding it is worth:

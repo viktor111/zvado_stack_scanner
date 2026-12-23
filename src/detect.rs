@@ -5,7 +5,7 @@ use serde::Serialize;
 use url::{Host, Url};
 
 use crate::page::Page;
-use crate::rules::{Category, Rules, Signal, Source};
+use crate::rules::{Category, Rules, Signal, Source, Tech};
 use crate::snapshot::{Dns, Outcome, Probe, Script, Snapshot};
 use crate::text;
 
@@ -107,40 +107,22 @@ pub fn detect(rules: &Rules, snapshot: &Snapshot) -> Vec<Detection> {
         hits.push(found);
     }
 
-    // What follows from the others. A technology is at least as likely as
-    // the likeliest one that implies it. Implications never circle, so
-    // chains settle within as many rounds as there are technologies.
-    let mut confidence = own.clone();
-    let mut implied_by: Vec<Option<usize>> = vec![None; techs.len()];
-    for _ in 0..techs.len() {
-        let before = confidence.clone();
-        for (from, tech) in techs.iter().enumerate() {
-            for &to in &tech.implies {
-                let lent = implied_by[to].map_or(0.0, |lender| confidence[lender]);
-                if confidence[from] > lent {
-                    implied_by[to] = Some(from);
-                }
-            }
+    // What follows from the others, and what a likelier technology accounts
+    // for. A technology that is accounted for is not there, so nothing
+    // follows from it either: what it lent is taken back, which may leave
+    // another to be accounted for in turn. Each round takes at least one
+    // technology out, so the rounds come to an end.
+    let mut gone = vec![false; techs.len()];
+    let (confidence, implied_by) = loop {
+        let (confidence, implied_by) = settled(rules, &own, &gone);
+        let accounted = accounted_for(techs, &confidence, &gone);
+        if accounted.is_empty() {
+            break (confidence, implied_by);
         }
-        for (to, lender) in implied_by.iter().enumerate() {
-            if let Some(lender) = lender {
-                confidence[to] = either([own[to], confidence[*lender]]);
-            }
+        for loser in accounted {
+            gone[loser] = true;
         }
-        if confidence == before {
-            break;
-        }
-    }
-
-    // Evidence that a likelier technology accounts for.
-    let before = confidence.clone();
-    for (winner, tech) in techs.iter().enumerate() {
-        for &loser in &tech.excludes {
-            if before[winner] > 0.0 && before[winner] >= before[loser] {
-                confidence[loser] = 0.0;
-            }
-        }
-    }
+    };
 
     // Within a category: the likeliest first, and of two equally likely, the
     // one that was seen before the one that was only inferred.
@@ -148,7 +130,7 @@ pub fn detect(rules: &Rules, snapshot: &Snapshot) -> Vec<Detection> {
         .iter()
         .enumerate()
         .filter_map(|(index, tech)| {
-            let percent = (confidence[index].min(MAX_CONFIDENCE) * 100.0).round() as u8;
+            let percent = percent(confidence[index]);
             if percent == 0 {
                 return None;
             }
@@ -179,6 +161,82 @@ pub fn detect(rules: &Rules, snapshot: &Snapshot) -> Vec<Detection> {
         .into_iter()
         .map(|(_, detection)| detection)
         .collect()
+}
+
+/// How likely a technology is, as it is reported: in percent, and never
+/// quite certain.
+fn percent(confidence: f64) -> u8 {
+    (confidence.min(MAX_CONFIDENCE) * 100.0).round() as u8
+}
+
+/// How likely each technology is once what follows from the others is
+/// counted in, and which other each has the most of that from. The
+/// technologies that are `gone` are not there: they are worth nothing and
+/// lend nothing.
+///
+/// A technology is at least as likely as the likeliest one that implies
+/// it. Implications never circle, so the technologies can be taken in an
+/// order that has each one settled before it lends.
+fn settled(rules: &Rules, own: &[f64], gone: &[bool]) -> (Vec<f64>, Vec<Option<usize>>) {
+    let techs = rules.techs();
+    let mut confidence: Vec<f64> = own
+        .iter()
+        .zip(gone)
+        .map(|(own, gone)| if *gone { 0.0 } else { *own })
+        .collect();
+    let mut implied_by: Vec<Option<usize>> = vec![None; techs.len()];
+    for &from in rules.in_order() {
+        if gone[from] {
+            continue;
+        }
+        if let Some(lender) = implied_by[from] {
+            confidence[from] = either([own[from], confidence[lender]]);
+        }
+        for &to in &techs[from].implies {
+            if gone[to] {
+                continue;
+            }
+            // Of two that lend the same, the one written first is named.
+            let lends_more = match implied_by[to] {
+                None => confidence[from] > 0.0,
+                Some(lender) => {
+                    confidence[from] > confidence[lender]
+                        || (confidence[from] == confidence[lender] && from < lender)
+                }
+            };
+            if lends_more {
+                implied_by[to] = Some(from);
+            }
+        }
+    }
+    (confidence, implied_by)
+}
+
+/// The technologies whose evidence another accounts for: each one that a
+/// technology at least as likely excludes. How likely is as it is
+/// reported, so that of two which both show as 99% one is the winner.
+/// Where two exclude each other and are as likely as each other, the one
+/// written first stays.
+fn accounted_for(techs: &[Tech], confidence: &[f64], gone: &[bool]) -> Vec<usize> {
+    let shown = |tech: usize| match gone[tech] {
+        true => 0,
+        false => percent(confidence[tech]),
+    };
+    let mut accounted = Vec::new();
+    for (winner, tech) in techs.iter().enumerate() {
+        if shown(winner) == 0 {
+            continue;
+        }
+        for &loser in &tech.excludes {
+            let mutual = techs[loser].excludes.contains(&winner);
+            let wins = shown(winner) > shown(loser)
+                || (shown(winner) == shown(loser) && !(mutual && loser < winner));
+            if wins && shown(loser) > 0 {
+                accounted.push(loser);
+            }
+        }
+    }
+    accounted
 }
 
 /// The chance that at least one of several independent observations is
@@ -674,6 +732,316 @@ mod tests {
     fn stronger_evidence_of_its_own_keeps_a_technology() {
         let detections = run(&[("set-cookie", "new=1"), ("set-cookie", "old=1")], "");
         assert_eq!(names(&detections), ["Old", "New"]);
+    }
+
+    /// What `rules` make of a page that came with `headers`: each
+    /// technology with how likely it is, and with what its last piece of
+    /// evidence is.
+    fn judged(rules: &Rules, headers: &[(&str, &str)]) -> Vec<(String, u8, String)> {
+        detect(rules, &snapshot(headers, ""))
+            .into_iter()
+            .map(|found| {
+                let last = found.evidence.last().cloned().unwrap_or_default();
+                (found.name, found.confidence, last)
+            })
+            .collect()
+    }
+
+    fn listed(judged: &[(String, u8, String)]) -> Vec<(&str, u8)> {
+        judged
+            .iter()
+            .map(|(name, confidence, _)| (name.as_str(), *confidence))
+            .collect()
+    }
+
+    #[test]
+    fn of_two_that_show_as_equally_likely_the_one_that_takes_over_is_listed() {
+        // Nothing is shown as more than 99% likely, however much points to
+        // it. What has more than that to its name is no likelier to the
+        // reader, and does not stay beside what accounts for it.
+        let rules = rules(
+            r#"
+            [[tech]]
+            name = "Platform"
+            category = "hosting"
+            excludes = ["Cloud"]
+            signals = [
+              { where = "header", name = "x-platform", weight = 0.99 },
+              { where = "header", name = "x-platform-maybe", weight = 0.904 },
+            ]
+
+            [[tech]]
+            name = "Cloud"
+            category = "hosting"
+            signals = [
+              { where = "header", name = "x-cloud", weight = 0.99 },
+              { where = "cookie", pattern = '^cloud$', weight = 0.99 },
+              { where = "header", name = "x-cloud-maybe", weight = 0.9049 },
+              { where = "header", name = "x-cloud-likely", weight = 0.92 },
+            ]
+            "#,
+        );
+        let headers = [
+            ("x-platform", "1"),
+            ("x-cloud", "1"),
+            ("set-cookie", "cloud=1"),
+        ];
+        assert_eq!(listed(&judged(&rules, &headers)), [("Platform", 99)]);
+        // What rounds to the same is as likely to the reader as well.
+        let headers = [("x-platform-maybe", "1"), ("x-cloud-maybe", "1")];
+        assert_eq!(listed(&judged(&rules, &headers)), [("Platform", 90)]);
+        // The less likely of the two still leaves the other alone.
+        let headers = [("x-platform-maybe", "1"), ("x-cloud-likely", "1")];
+        assert_eq!(
+            listed(&judged(&rules, &headers)),
+            [("Cloud", 92), ("Platform", 90)]
+        );
+    }
+
+    #[test]
+    fn of_two_that_exclude_each_other_one_is_left() {
+        let rules = rules(
+            r#"
+            [[tech]]
+            name = "First"
+            category = "server"
+            excludes = ["Second"]
+            signals = [
+              { where = "header", name = "x-first", weight = 0.9 },
+              { where = "header", name = "x-first-weak", weight = 0.4 },
+            ]
+
+            [[tech]]
+            name = "Second"
+            category = "server"
+            excludes = ["First"]
+            signals = [
+              { where = "header", name = "x-second", weight = 0.9 },
+              { where = "header", name = "x-second-weak", weight = 0.4 },
+            ]
+            "#,
+        );
+        let left = |headers: &[(&str, &str)]| {
+            let judged = judged(&rules, headers);
+            listed(&judged)
+                .iter()
+                .map(|(name, _)| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(&[("x-first", "1"), ("x-second-weak", "1")]), ["First"]);
+        assert_eq!(
+            left(&[("x-first-weak", "1"), ("x-second", "1")]),
+            ["Second"]
+        );
+        // As likely as each other: both were left out, each by the other.
+        // The one that is written first stays.
+        assert_eq!(left(&[("x-first", "1"), ("x-second", "1")]), ["First"]);
+        assert_eq!(left(&[("x-second", "1")]), ["Second"]);
+    }
+
+    #[test]
+    fn nothing_follows_from_a_technology_that_another_accounts_for() {
+        let rules = rules(
+            r#"
+            [[tech]]
+            name = "Boss"
+            category = "backend"
+            excludes = ["Parent"]
+            signals = [{ where = "header", name = "x-boss", weight = 0.9 }]
+
+            [[tech]]
+            name = "Parent"
+            category = "backend"
+            implies = ["Child"]
+            signals = [{ where = "header", name = "x-parent", weight = 0.8 }]
+
+            [[tech]]
+            name = "Child"
+            category = "backend"
+            implies = ["Grandchild"]
+            signals = [{ where = "header", name = "x-child", weight = 0.3 }]
+
+            [[tech]]
+            name = "Grandchild"
+            category = "backend"
+
+            [[tech]]
+            name = "Rival"
+            category = "backend"
+            excludes = ["Child"]
+            signals = [{ where = "header", name = "x-rival", weight = 0.5 }]
+            "#,
+        );
+
+        // While its parent is there, the child is as likely as the parent.
+        let judged_with_parent = judged(&rules, &[("x-parent", "1"), ("x-child", "1")]);
+        assert_eq!(
+            judged_with_parent,
+            [
+                ("Child".to_string(), 86, "implied by Parent".to_string()),
+                ("Grandchild".to_string(), 86, "implied by Child".to_string()),
+                ("Parent".to_string(), 80, "header x-parent: 1".to_string()),
+            ]
+        );
+
+        // Once the parent is accounted for it is not there, and what it
+        // lent is not either: the child was listed at 86%, as implied by a
+        // technology that was not on the list.
+        let headers = [("x-boss", "1"), ("x-parent", "1"), ("x-child", "1")];
+        assert_eq!(
+            judged(&rules, &headers),
+            [
+                ("Boss".to_string(), 90, "header x-boss: 1".to_string()),
+                ("Child".to_string(), 30, "header x-child: 1".to_string()),
+                ("Grandchild".to_string(), 30, "implied by Child".to_string()),
+            ]
+        );
+        // With nothing of its own, nothing is left of the child.
+        let headers = [("x-boss", "1"), ("x-parent", "1")];
+        assert_eq!(listed(&judged(&rules, &headers)), [("Boss", 90)]);
+
+        // What is taken back from one may leave it to be accounted for by
+        // another, and what followed from it goes with it.
+        let headers = [("x-parent", "1"), ("x-child", "1"), ("x-rival", "1")];
+        assert_eq!(
+            listed(&judged(&rules, &headers)),
+            [
+                ("Child", 86),
+                ("Grandchild", 86),
+                ("Parent", 80),
+                ("Rival", 50)
+            ]
+        );
+        let headers = [
+            ("x-boss", "1"),
+            ("x-parent", "1"),
+            ("x-child", "1"),
+            ("x-rival", "1"),
+        ];
+        assert_eq!(
+            listed(&judged(&rules, &headers)),
+            [("Boss", 90), ("Rival", 50)]
+        );
+    }
+
+    #[test]
+    fn of_several_that_imply_a_technology_the_likeliest_is_named() {
+        let rules = rules(
+            r#"
+            [[tech]]
+            name = "Base"
+            category = "backend"
+
+            [[tech]]
+            name = "Late"
+            category = "frontend"
+            implies = ["Base"]
+            signals = [{ where = "header", name = "x-late", weight = 0.7 }]
+
+            [[tech]]
+            name = "Early"
+            category = "frontend"
+            implies = ["Late", "Base"]
+            signals = [{ where = "header", name = "x-early", weight = 0.7 }]
+
+            [[tech]]
+            name = "Strong"
+            category = "frontend"
+            implies = ["Base"]
+            signals = [{ where = "header", name = "x-strong", weight = 0.9 }]
+            "#,
+        );
+        let base = |headers: &[(&str, &str)]| {
+            let judged = judged(&rules, headers);
+            let (_, confidence, by) = judged.iter().find(|(name, ..)| name == "Base").unwrap();
+            (*confidence, by.clone())
+        };
+        assert_eq!(
+            base(&[("x-late", "1")]),
+            (70, "implied by Late".to_string())
+        );
+        assert_eq!(
+            base(&[("x-late", "1"), ("x-strong", "1")]),
+            (90, "implied by Strong".to_string())
+        );
+        // What one has from another counts before it lends: Late is 91%
+        // likely with what Early lends it, and lends that on.
+        assert_eq!(
+            base(&[("x-late", "1"), ("x-early", "1"), ("x-strong", "1")]),
+            (91, "implied by Late".to_string())
+        );
+        // Of two that lend the same, the one written first is named.
+        assert_eq!(
+            base(&[("x-early", "1")]),
+            (70, "implied by Late".to_string())
+        );
+    }
+
+    #[test]
+    fn a_long_chain_of_implications_settles_in_one_go() {
+        // Ten thousand technologies, each implying the next, written from
+        // the last to the first.
+        let count = 10_000;
+        let mut text: String = (1..count)
+            .rev()
+            .map(|at| {
+                format!(
+                    "[[tech]]\nname = \"T{at}\"\ncategory = \"cdn\"\nimplies = [\"T{}\"]\n",
+                    at + 1
+                )
+            })
+            .collect();
+        text.push_str(&format!(
+            "[[tech]]\nname = \"T{count}\"\ncategory = \"cdn\"\n"
+        ));
+        text.push_str(
+            "[[tech]]\nname = \"T0\"\ncategory = \"cdn\"\nimplies = [\"T1\"]\n\
+             signals = [{ where = \"header\", name = \"x-first\", weight = 0.8 }]\n",
+        );
+        let rules = rules(&text);
+
+        let started = std::time::Instant::now();
+        let detections = detect(&rules, &snapshot(&[("x-first", "1")], ""));
+        assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+
+        assert_eq!(detections.len(), count + 1);
+        assert!(detections.iter().all(|found| found.confidence == 80));
+        assert_eq!(
+            found(&detections, &format!("T{count}")).evidence,
+            [format!("implied by T{}", count - 1)]
+        );
+    }
+
+    #[test]
+    fn what_accounts_for_another_does_so_however_much_points_to_the_other() {
+        // Netlify and Heroku run on Amazon's servers, and it shows.
+        let on = |headers: &[(&str, &str)]| {
+            let detections = real(headers, "");
+            names(&detections)
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let amazon = [
+            ("x-amz-request-id", "8F3A"),
+            ("set-cookie", "AWSALB=abc; Path=/"),
+        ];
+        assert_eq!(on(&amazon), ["AWS"]);
+        let netlify: Vec<_> = [("x-nf-request-id", "01J"), ("server", "Netlify")]
+            .into_iter()
+            .chain(amazon)
+            .collect();
+        assert_eq!(on(&netlify), ["Netlify"]);
+
+        // ASP.NET Core, by its own server, with what says only "ASP.NET"
+        // said in three ways beside it.
+        let dotnet = [
+            ("server", "Kestrel"),
+            ("x-aspnet-version", "4.0.30319"),
+            ("set-cookie", "ASP.NET_SessionId=abc; path=/"),
+            ("x-powered-by", "ASP.NET"),
+        ];
+        assert_eq!(on(&dotnet), ["ASP.NET Core", "Kestrel"]);
     }
 
     #[test]
