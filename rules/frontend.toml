@@ -80,8 +80,10 @@ signals = [
   { where = "code", pattern = '\bVue\.js v(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
   { where = "code", pattern = '\*\s*vue v(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
   { where = "code", pattern = '@vue/(?:runtime-core|runtime-dom) v(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
-  # Names Vue 3 keeps in a build, then one of Vue 2's settings.
-  { where = "code", pattern = '\b__v_isVNode\b', weight = 0.95 },
+  # Names Vue 3 keeps in a build, then one of Vue 2's settings. The first
+  # only where Vue sets it: error trackers read it off whatever they are
+  # handed, to tell whether it is Vue's.
+  { where = "code", pattern = '\b__v_isVNode:\s*(?:!0|true)\b', weight = 0.95 },
   { where = "code", pattern = '\b__vccOpts\b', weight = 0.9 },
   { where = "code", pattern = '\bproductionTip\b', weight = 0.9 },
 ]

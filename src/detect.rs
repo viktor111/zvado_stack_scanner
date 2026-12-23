@@ -932,6 +932,10 @@ mod tests {
             ),
             ("const a=e=>e.__vccOpts||e;", "Vue.js"),
             (
+                "const c={__v_isVNode:!0,__v_skip:!0,type:e,props:t}",
+                "Vue.js",
+            ),
+            (
                 "rootEl.setAttribute(`ng-version`,`22.3.4+sha-b184388`);var x=e?[`ng-version`,`22.3.4+sha-b184388`]:[]",
                 "Angular 22.3.4",
             ),
@@ -998,6 +1002,19 @@ mod tests {
             let detections = coded(&[("https://site.test/assets/main-8d2f.js", code)], "");
             assert_eq!(summary(&detections), [*expected], "{code}");
         }
+    }
+
+    #[test]
+    fn code_that_checks_for_vue_is_not_taken_for_vue() {
+        // As an error tracker asks whether what it was handed is Vue's.
+        let detections = coded(
+            &[(
+                "https://site.test/assets/index-8986b9ea.js",
+                r#"function x(t){return!("object"!=typeof t||null===t||!(t.__isVue||t._isVue||t.__v_isVNode))}"#,
+            )],
+            "",
+        );
+        assert!(detections.is_empty(), "{detections:#?}");
     }
 
     #[test]
