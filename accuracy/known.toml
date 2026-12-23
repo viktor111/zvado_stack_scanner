@@ -110,10 +110,11 @@ not = ["React", "Vue.js", "Angular", "Drupal", "Joomla"]
 
 # ── Site generators, on their own sites ────────────────────────────────────
 
+# Google's name servers answer for the domain, and Netlify serves the site.
 [[site]]
 target = "www.gatsbyjs.com"
 runs = ["Gatsby", "React", "webpack", "Netlify"]
-not = ["Vue.js", "Angular", "Next.js", "WordPress"]
+not = ["Vue.js", "Angular", "Next.js", "WordPress", "Google Cloud"]
 
 [[site]]
 target = "astro.build"
@@ -162,17 +163,19 @@ runs = ["MkDocs", "GitHub Pages", "Fastly"]
 not = ["WordPress", "React", "Docusaurus"]
 
 # FastAPI's documentation moved from MkDocs to Zensical, as its generator
-# tag says. Nothing of FastAPI serves it.
+# tag says. Nothing of FastAPI serves it: the project publishes it to
+# Cloudflare Pages, which only the name its host is an alias for shows.
 [[site]]
 target = "fastapi.tiangolo.com"
-runs = ["Zensical"]
-not = ["WordPress", "React", "Docusaurus", "FastAPI"]
+runs = ["Zensical", "Cloudflare Pages", "Cloudflare"]
+not = ["WordPress", "React", "Docusaurus", "FastAPI", "GitHub Pages"]
 
-# The TypeScript site is a Gatsby site.
+# The TypeScript site is a Gatsby site, published to GitHub Pages. Its
+# domain's DNS is kept by Azure, which serves none of it.
 [[site]]
 target = "www.typescriptlang.org"
-runs = ["Gatsby", "React"]
-not = ["Vue.js", "Angular", "Next.js"]
+runs = ["Gatsby", "React", "GitHub Pages"]
+not = ["Vue.js", "Angular", "Next.js", "Azure"]
 
 [[site]]
 target = "spring.io"
@@ -270,7 +273,9 @@ not = ["WordPress", "Vue.js", "Angular"]
 target = "github.com"
 runs = ["React"]
 unseen = ["Ruby on Rails", "Ruby"]
-not = ["Vue.js", "Angular", "AngularJS", "WordPress", "PHP"]
+# Amazon's name servers answer for the domain. The site is in GitHub's own
+# data centres.
+not = ["Vue.js", "Angular", "AngularJS", "WordPress", "PHP", "AWS"]
 
 [[site]]
 target = "rubygems.org"
@@ -340,6 +345,7 @@ not = ["PHP", "WordPress", "Ruby on Rails", "Flask", "React", "Vue.js"]
 
 [[site]]
 target = "readthedocs.org"
+runs = ["Read the Docs"]
 unseen = ["Django", "Python"]
 not = ["PHP", "WordPress", "Ruby on Rails", "Flask"]
 
@@ -383,10 +389,12 @@ target = "symfony.com"
 unseen = ["Symfony", "PHP"]
 not = ["WordPress", "Laravel", "Ruby on Rails", "Django"]
 
+# php.net is handed out by bunny.net.
 [[site]]
 target = "www.php.net"
+runs = ["bunny.net"]
 unseen = ["PHP"]
-not = ["WordPress", "Laravel", "Symfony", "Ruby on Rails"]
+not = ["WordPress", "Laravel", "Symfony", "Ruby on Rails", "Cloudflare", "Fastly"]
 
 # Spring Initializr: a Spring Boot application with a React page.
 [[site]]
@@ -465,11 +473,11 @@ runs = ["Google Cloud"]
 unseen = ["Go"]
 not = ["PHP", "WordPress", "React", "Vue.js"]
 
-# hex.pm is a Phoenix application.
+# hex.pm is a Phoenix application, kept on Google Cloud.
 [[site]]
 target = "hex.pm"
-runs = ["Phoenix"]
-not = ["PHP", "WordPress", "Ruby on Rails", "React"]
+runs = ["Phoenix", "Google Cloud"]
+not = ["PHP", "WordPress", "Ruby on Rails", "React", "AWS"]
 
 [[site]]
 target = "www.phoenixframework.org"
@@ -542,9 +550,10 @@ target = "codesandbox.io"
 runs = ["React"]
 not = ["Vue.js", "Angular", "WordPress"]
 
+# Railway keeps its own site.
 [[site]]
 target = "railway.com"
-runs = ["React"]
+runs = ["React", "Railway"]
 not = ["Vue.js", "Angular", "WordPress"]
 
 [[site]]
@@ -704,3 +713,20 @@ not = ["Vercel", "Netlify", "Heroku", "WordPress"]
 target = "render.com"
 runs = ["Render"]
 not = ["Vercel", "Netlify", "Heroku", "WordPress"]
+
+# ── Where a site is kept, as the DNS tells it ──────────────────────────────
+
+# The Rails site is a static one, published to GitHub Pages, which Fastly
+# hands out. Cloudflare's name servers answer for the domain and serve none
+# of it.
+[[site]]
+target = "rubyonrails.org"
+runs = ["GitHub Pages", "Fastly"]
+not = ["Ruby on Rails", "Cloudflare", "WordPress"]
+
+# Tornado's documentation is on Read the Docs, as its `X-RTD-Project` header
+# says.
+[[site]]
+target = "www.tornadoweb.org"
+runs = ["Read the Docs"]
+not = ["Tornado", "WordPress", "GitHub Pages"]

@@ -638,7 +638,7 @@ at its API or in its error page is in a snapshot only if `--follow-apis` or
 ### The sites zss is scored on
 
 [`accuracy/known.toml`](accuracy/known.toml) is such a file for `zss` itself:
-118 sites whose stack is public knowledge. Most are the sites of frameworks,
+120 sites whose stack is public knowledge. Most are the sites of frameworks,
 generators and servers, which are built with what they are about; the rest
 are applications whose makers have said what they run on. The rows above are
 from its first run, and the rules are better for it: a page that showed a
@@ -646,8 +646,8 @@ picture kept by WordPress was taken for WordPress, "the page you were looking
 for doesn't exist" for a Rails application, and an error tracker that knows
 the words of React's messages for React.
 
-With `--deep` and `--follow-apis`, 220 of the 266 technologies those sites are
-known to run on are found (82%), and none of the 427 they are known not to
+With `--deep` and `--follow-apis`, 230 of the 276 technologies those sites are
+known to run on are found (83%), and none of the 440 they are known not to
 run on. The 46 that are not found are marked `unseen`, and say more about
 what can be seen from outside than the percentage does: GitHub's Rails,
 Stack Overflow's ASP.NET Core and python.org's Django leave no mark on what
