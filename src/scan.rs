@@ -5,14 +5,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use reqwest::StatusCode;
+use reqwest::{StatusCode, Url};
 use serde::Serialize;
 
 use crate::cert::CertInfo;
 use crate::detect::{self, Detection};
 use crate::fetch::Fetcher;
 use crate::rules::Rules;
-use crate::snapshot::Snapshot;
+use crate::snapshot::{Apis, Followed, Outcome, Snapshot};
 use crate::store::Store;
 use crate::target::Target;
 use crate::text;
@@ -22,6 +22,9 @@ const RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Longest piece of an unparseable target kept in its report.
 const MAX_INVALID_TARGET: usize = 60;
+
+/// Most API hosts on other sites that a note names.
+const MAX_ELSEWHERE_NAMED: usize = 4;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Report {
@@ -47,10 +50,145 @@ pub struct Report {
     /// How much of the page's code was looked into, when scripts were
     /// fetched at all.
     pub scripts: Option<ScriptsRead>,
+    /// What the API hosts that the site's code names run on, when following
+    /// them was asked for.
+    pub apis: Option<Vec<Api>>,
     /// The certificate of the server that sent the page.
     pub certificate: Option<CertInfo>,
     /// Why the target was not scanned, when it was not.
     pub error: Option<String>,
+}
+
+/// A host that was followed from the site's code, and what it runs on.
+#[derive(Debug, Clone, Serialize)]
+pub struct Api {
+    /// The address that was asked for: the host's front page.
+    pub url: String,
+    /// Where the site names the host: `the page`, or a script's file.
+    pub named_in: String,
+    /// The address on the host that answered, after any redirects there.
+    pub final_url: Option<String>,
+    /// The HTTP status of the answer. An API often has nothing at its front
+    /// page, and what refuses still shows what it is.
+    pub status: Option<u16>,
+    pub redirects: usize,
+    /// Where the host sent the scan on to, when that was to another host.
+    /// What is there is not the API, and it is not visited.
+    pub redirects_to: Option<String>,
+    pub address: Option<String>,
+    pub technologies: Vec<Detection>,
+    /// How many further technologies were left out for being less likely
+    /// than asked for.
+    pub hidden: usize,
+    pub certificate: Option<CertInfo>,
+    /// Why the host was not visited, when it was not.
+    pub error: Option<String>,
+}
+
+impl Api {
+    fn of(followed: Followed, rules: &Rules, min_confidence: u8) -> Self {
+        let answer = match followed.outcome {
+            Outcome::Answered(answer) => *answer,
+            Outcome::Failed(error) => {
+                return Api {
+                    url: followed.url,
+                    named_in: followed.named_in,
+                    final_url: None,
+                    status: None,
+                    redirects: 0,
+                    redirects_to: None,
+                    address: None,
+                    technologies: Vec::new(),
+                    hidden: 0,
+                    certificate: None,
+                    error: Some(error),
+                };
+            }
+        };
+        let redirects_to = sent_on(&answer);
+        let (technologies, hidden) = likely(detect::detect(rules, &answer), min_confidence);
+        let page = answer.page();
+        Api {
+            url: followed.url,
+            named_in: followed.named_in,
+            final_url: Some(page.url.clone()),
+            status: Some(page.status),
+            redirects: answer.hops.len() - 1,
+            redirects_to,
+            address: page.address.clone(),
+            technologies,
+            hidden,
+            certificate: answer.certificate,
+            error: None,
+        }
+    }
+}
+
+/// Where a followed host sent the scan on to, if its answer is a redirect.
+/// A redirect within the host is followed, so this one leads off it, and
+/// what is there is left alone.
+fn sent_on(answer: &Snapshot) -> Option<String> {
+    let page = answer.page();
+    if !(300..400).contains(&page.status) {
+        return None;
+    }
+    let (_, location) = page.headers.iter().find(|(name, _)| name == "location")?;
+    let from = Url::parse(&page.url).ok()?;
+    Some(from.join(location).ok()?.to_string())
+}
+
+/// The technologies of `all` that are at least `min_confidence` percent
+/// likely, and how many are not.
+fn likely(all: Vec<Detection>, min_confidence: u8) -> (Vec<Detection>, usize) {
+    let found = all.len();
+    let likely: Vec<Detection> = all
+        .into_iter()
+        .filter(|detection| detection.confidence >= min_confidence)
+        .collect();
+    let hidden = found - likely.len();
+    (likely, hidden)
+}
+
+/// What the reader should know about the hosts that were not followed.
+fn api_notes(apis: &Apis) -> Vec<String> {
+    let mut notes = Vec::new();
+    match apis.over_limit {
+        0 => {}
+        1 => notes.push(
+            "1 more API host of the site was not followed (--follow-limit allows more)".to_string(),
+        ),
+        count => notes.push(format!(
+            "{count} more API hosts of the site were not followed (--follow-limit allows more)"
+        )),
+    }
+    match apis.refused {
+        0 => {}
+        1 => notes.push(
+            "1 API host on a private address was not followed (--allow-private follows it)"
+                .to_string(),
+        ),
+        count => notes.push(format!(
+            "{count} API hosts on private addresses were not followed \
+             (--allow-private follows them)"
+        )),
+    }
+    if !apis.elsewhere.is_empty() {
+        let mut names = apis
+            .elsewhere
+            .iter()
+            .take(MAX_ELSEWHERE_NAMED)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        match apis.elsewhere.len().saturating_sub(MAX_ELSEWHERE_NAMED) {
+            0 => {}
+            more => names.push_str(&format!(" and {more} more")),
+        }
+        notes.push(format!(
+            "the site's code also calls APIs on other sites, which are not followed: {names}"
+        ));
+    }
+    notes
 }
 
 /// How many of a page's scripts were fetched and looked into.
@@ -74,6 +212,7 @@ impl Report {
             hidden: 0,
             notes: Vec::new(),
             scripts: None,
+            apis: None,
             certificate: None,
             error: Some(error),
         }
@@ -120,12 +259,15 @@ impl Report {
             )),
         }
 
-        let all = detect::detect(rules, &snapshot);
-        let found = all.len();
-        let technologies: Vec<Detection> = all
-            .into_iter()
-            .filter(|detection| detection.confidence >= min_confidence)
-            .collect();
+        if let Some(apis) = &snapshot.apis {
+            notes.extend(api_notes(apis));
+        }
+
+        let (technologies, hidden) = likely(detect::detect(rules, &snapshot), min_confidence);
+        let scripts = snapshot.script_count.map(|count| ScriptsRead {
+            listed: count.listed,
+            read: snapshot.scripts.len(),
+        });
 
         Report {
             target: target.to_string(),
@@ -134,16 +276,44 @@ impl Report {
             status: Some(page.status),
             redirects: snapshot.hops.len() - 1,
             address: page.address.clone(),
-            hidden: found - technologies.len(),
+            hidden,
             technologies,
             notes,
-            scripts: snapshot.script_count.map(|count| ScriptsRead {
-                listed: count.listed,
-                read: snapshot.scripts.len(),
+            scripts,
+            apis: snapshot.apis.map(|apis| {
+                apis.followed
+                    .into_iter()
+                    .map(|followed| Api::of(followed, rules, min_confidence))
+                    .collect()
             }),
             certificate: snapshot.certificate,
             error: None,
         }
+    }
+}
+
+impl Report {
+    /// The hosts that were followed from the site's code.
+    pub fn followed(&self) -> &[Api] {
+        self.apis.as_deref().unwrap_or_default()
+    }
+
+    /// How many technologies the report lists: the site's, and those of the
+    /// hosts that were followed.
+    pub fn found(&self) -> usize {
+        let followed: usize = self
+            .followed()
+            .iter()
+            .map(|api| api.technologies.len())
+            .sum();
+        self.technologies.len() + followed
+    }
+
+    /// How many technologies were left out of the report for being less
+    /// likely than asked for.
+    pub fn hidden_in_all(&self) -> usize {
+        let followed: usize = self.followed().iter().map(|api| api.hidden).sum();
+        self.hidden + followed
     }
 }
 
@@ -250,12 +420,24 @@ mod tests {
 
     /// A scanner that keeps what it sees in `store`.
     fn scanner_saving(store: Option<Store>, retries: u32, min_confidence: u8) -> Scanner {
+        scanner_with(store, None, retries, min_confidence)
+    }
+
+    /// A scanner that follows up to `follow_apis` of the API hosts a site
+    /// names, if any.
+    fn scanner_with(
+        store: Option<Store>,
+        follow_apis: Option<usize>,
+        retries: u32,
+        min_confidence: u8,
+    ) -> Scanner {
         let fetcher = Fetcher::new(fetch::Options {
             timeout: Duration::from_secs(5),
             user_agent: "zss-test".into(),
             insecure: false,
             scripts: true,
             allow_private: false,
+            follow_apis,
         })
         .unwrap();
         Scanner::new(
@@ -626,6 +808,298 @@ mod tests {
         assert!(report.error.is_some());
         assert_eq!(scanner.unsaved(), 0);
         assert!(store::files(&scratch.0).unwrap().is_empty());
+    }
+
+    /// A site built with React whose code calls an API on another port,
+    /// where Express answers behind nginx.
+    async fn a_site_with_an_api() -> (u16, u16) {
+        let api = serve(|_| {
+            response(
+                "404 Not Found",
+                &[("Server", "nginx/1.25.3"), ("X-Powered-By", "Express")],
+                "<pre>Cannot GET /</pre>",
+            )
+        })
+        .await;
+        let port = serve(move |request| {
+            if request.starts_with("GET / ") {
+                response(
+                    "200 OK",
+                    &[],
+                    &page(
+                        r#"<script src="/app.js"></script>"#,
+                        r#"<div id="root"></div>"#,
+                    ),
+                )
+            } else if request.starts_with("GET /app.js ") {
+                response(
+                    "200 OK",
+                    &[],
+                    &format!(
+                        r#"var r={{version:"19.3.1",rendererPackageName:"react-dom"}};
+                           fetch("http://127.0.0.1:{api}/api/items");"#
+                    ),
+                )
+            } else {
+                response("404 Not Found", &[], "")
+            }
+        })
+        .await;
+        (port, api)
+    }
+
+    fn found_at(api: &Api) -> Vec<&str> {
+        api.technologies.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn what_an_api_host_runs_on_is_part_of_the_scan() {
+        let (port, api) = a_site_with_an_api().await;
+
+        let report = scanner_with(None, Some(3), 0, 50)
+            .scan(&target(port, "/"))
+            .await;
+
+        assert_eq!(names(&report), ["React"]);
+        let apis = report.apis.as_deref().unwrap();
+        assert_eq!(apis.len(), 1);
+        assert_eq!(apis[0].url, format!("http://127.0.0.1:{api}/"));
+        assert_eq!(apis[0].named_in, "app.js");
+        assert_eq!(apis[0].final_url, Some(format!("http://127.0.0.1:{api}/")));
+        assert_eq!(apis[0].status, Some(404));
+        assert_eq!(apis[0].address, Some(format!("127.0.0.1:{api}")));
+        assert_eq!(found_at(&apis[0]), ["Express", "Node.js", "nginx"]);
+        assert_eq!(apis[0].technologies[2].version.as_deref(), Some("1.25.3"));
+        assert_eq!(apis[0].error, None);
+        assert_eq!(report.found(), 4);
+        // An API has no front page to speak of: nothing to warn about.
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+    }
+
+    #[tokio::test]
+    async fn a_scan_that_follows_nothing_says_nothing_of_api_hosts() {
+        let (port, _) = a_site_with_an_api().await;
+
+        let report = scanner(0, 50).scan(&target(port, "/")).await;
+
+        assert_eq!(names(&report), ["React"]);
+        assert!(report.apis.is_none());
+        assert_eq!(report.found(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_saved_scan_keeps_what_the_api_hosts_sent() {
+        let (port, _) = a_site_with_an_api().await;
+        let scratch = Scratch::new();
+        let scanner = scanner_with(Some(Store::open(&scratch.0).unwrap()), Some(3), 0, 50);
+
+        let live = scanner.scan(&target(port, "/")).await;
+
+        assert_eq!(
+            found_at(&live.followed()[0]),
+            ["Express", "Node.js", "nginx"]
+        );
+        let files = store::files(&scratch.0).unwrap();
+        let (saved_target, saved) = store::load(&files[0]).unwrap();
+        let replayed = Report::of(&saved_target, saved, &Rules::built_in(), 50);
+        assert_eq!(
+            serde_json::to_value(&replayed).unwrap(),
+            serde_json::to_value(&live).unwrap()
+        );
+    }
+
+    /// A response: where it came from, its status and its headers.
+    type Sent<'a> = (&'a str, u16, &'a [(&'a str, &'a str)]);
+
+    /// A host followed from `https://www.site.test/` that answered with
+    /// `hops`, the last of them with `body`.
+    fn followed(hops: &[Sent], body: &str) -> Followed {
+        let mut answer = snapshot(&[], body);
+        answer.certificate = Some(crate::testing::certificate("C=US, O=Example CA"));
+        answer.hops = hops
+            .iter()
+            .map(|(url, status, headers)| crate::snapshot::Hop {
+                url: url.to_string(),
+                status: *status,
+                headers: headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                address: Some("192.0.2.20:443".into()),
+            })
+            .collect();
+        Followed {
+            url: hops[0].0.to_string(),
+            named_in: "app.js".into(),
+            outcome: Outcome::Answered(Box::new(answer)),
+        }
+    }
+
+    #[test]
+    fn an_api_host_that_sends_its_visitors_elsewhere_says_where() {
+        // Nothing at its front page but a redirect to the documentation.
+        let sent_on = followed(
+            &[
+                (
+                    "http://api.site.test/",
+                    301,
+                    &[("location", "https://api.site.test/")],
+                ),
+                (
+                    "https://api.site.test/",
+                    302,
+                    &[
+                        ("x-powered-by", "Express"),
+                        ("location", "//docs.site.test/api"),
+                    ],
+                ),
+            ],
+            "",
+        );
+
+        let api = Api::of(sent_on, &Rules::built_in(), 50);
+
+        assert_eq!(found_at(&api), ["Express", "Node.js"]);
+        assert_eq!(api.status, Some(302));
+        assert_eq!(api.redirects, 1);
+        assert_eq!(api.final_url.as_deref(), Some("https://api.site.test/"));
+        assert_eq!(
+            api.redirects_to.as_deref(),
+            Some("https://docs.site.test/api")
+        );
+        // The certificate is the host's own.
+        assert!(api.certificate.is_some());
+    }
+
+    #[test]
+    fn an_api_host_that_answers_sends_its_visitors_nowhere() {
+        let answered = followed(
+            &[
+                (
+                    "https://api.site.test/",
+                    302,
+                    &[("x-powered-by", "Express"), ("location", "/v1/")],
+                ),
+                // A header that only looks like a redirect's.
+                (
+                    "https://api.site.test/v1/",
+                    200,
+                    &[("server", "nginx"), ("location", "https://docs.site.test/")],
+                ),
+            ],
+            "{}",
+        );
+
+        let api = Api::of(answered, &Rules::built_in(), 50);
+
+        assert_eq!(found_at(&api), ["Express", "Node.js", "nginx"]);
+        assert_eq!(api.status, Some(200));
+        assert_eq!(api.redirects, 1);
+        assert_eq!(api.final_url.as_deref(), Some("https://api.site.test/v1/"));
+        assert_eq!(api.redirects_to, None);
+    }
+
+    #[test]
+    fn an_api_host_that_was_not_reached_is_reported_with_the_reason() {
+        let unreached = Followed {
+            url: "https://api.site.test/".into(),
+            named_in: "the page".into(),
+            outcome: Outcome::Failed("timed out after 10s (--timeout allows more)".into()),
+        };
+
+        let api = Api::of(unreached, &Rules::built_in(), 50);
+
+        assert_eq!(api.url, "https://api.site.test/");
+        assert_eq!(api.named_in, "the page");
+        assert_eq!(
+            api.error.as_deref(),
+            Some("timed out after 10s (--timeout allows more)")
+        );
+        assert_eq!((api.status, api.final_url), (None, None));
+        assert!(api.technologies.is_empty());
+    }
+
+    #[test]
+    fn unlikely_technologies_of_an_api_host_are_counted_too() {
+        let mut visit = snapshot(&[], "<p>hello</p>");
+        visit.apis = Some(Apis {
+            followed: vec![followed(
+                &[(
+                    "https://api.site.test/",
+                    200,
+                    &[("x-powered-by", "Express")],
+                )],
+                "{}",
+            )],
+            ..Apis::default()
+        });
+
+        let shown = Report::of(
+            &Target::parse("site.test").unwrap(),
+            visit.clone(),
+            &Rules::built_in(),
+            50,
+        );
+        let cut = Report::of(
+            &Target::parse("site.test").unwrap(),
+            visit,
+            &Rules::built_in(),
+            100,
+        );
+
+        assert_eq!(found_at(&shown.followed()[0]), ["Express", "Node.js"]);
+        assert_eq!(shown.hidden_in_all(), 0);
+        assert!(cut.followed()[0].technologies.is_empty());
+        assert_eq!(cut.followed()[0].hidden, 2);
+        assert_eq!((cut.hidden, cut.hidden_in_all()), (0, 2));
+    }
+
+    #[test]
+    fn hosts_that_were_not_followed_are_mentioned() {
+        let mut visit = snapshot(&[], "<p>hello</p>");
+        visit.apis = Some(Apis {
+            followed: Vec::new(),
+            over_limit: 2,
+            refused: 1,
+            elsewhere: (1..=6).map(|i| format!("api.other{i}.test")).collect(),
+        });
+
+        let report = Report::of(
+            &Target::parse("site.test").unwrap(),
+            visit.clone(),
+            &Rules::built_in(),
+            50,
+        );
+
+        assert_eq!(
+            report.notes,
+            [
+                "2 more API hosts of the site were not followed (--follow-limit allows more)",
+                "1 API host on a private address was not followed (--allow-private follows it)",
+                "the site's code also calls APIs on other sites, which are not followed: \
+                 api.other1.test, api.other2.test, api.other3.test, api.other4.test and 2 more",
+            ]
+        );
+        assert_eq!(report.apis.as_deref().map(<[Api]>::len), Some(0));
+
+        visit.apis = Some(Apis {
+            over_limit: 1,
+            refused: 3,
+            ..Apis::default()
+        });
+        let report = Report::of(
+            &Target::parse("site.test").unwrap(),
+            visit,
+            &Rules::built_in(),
+            50,
+        );
+        assert_eq!(
+            report.notes,
+            [
+                "1 more API host of the site was not followed (--follow-limit allows more)",
+                "3 API hosts on private addresses were not followed (--allow-private follows them)",
+            ]
+        );
     }
 
     #[test]

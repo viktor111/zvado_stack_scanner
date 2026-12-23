@@ -52,6 +52,7 @@ zss -f - < sites.txt                       # targets from stdin
 zss example.com -o json                    # for scripts
 zss example.com -m 0                       # include the unlikely guesses
 zss example.com --no-scripts               # one request: the page and nothing else
+zss example.com --follow-apis              # also look at the API hosts its code calls
 zss localhost:3000                         # a site on your own machine
 zss staging.internal --insecure            # certificate cannot be verified
 zss example.com --rules my-rules.toml      # with rules of your own
@@ -67,13 +68,15 @@ a comment.
 | Option | Default | Meaning |
 |---|---|---|
 | `-f, --file <PATH>` | | Read more targets from a file; `-` reads stdin |
-| `-t, --timeout <SECONDS>` | 10 | Time allowed per attempt for a target: its redirects, its page and the page's scripts |
+| `-t, --timeout <SECONDS>` | 10 | Time allowed per attempt for a target: its redirects, its page, the page's scripts and the hosts followed from it |
 | `-r, --retries <N>` | 1 | Extra attempts for a target that cannot be reached |
 | `-j, --concurrency <N>` | 16 | Targets scanned at the same time |
 | `-m, --min-confidence <PERCENT>` | 50 | Leave out technologies less likely than this |
 | `-e, --explain` | | List the evidence behind each technology |
 | `-k, --insecure` | | Scan sites whose certificate cannot be verified as well |
 | `--no-scripts` | | Read the page only, without fetching the scripts it loads |
+| `--follow-apis` | | Also visit the API hosts that the site's code calls (see [API hosts](#api-hosts)) |
+| `--follow-limit <N>` | 3 | Most API hosts followed from one site; needs `--follow-apis` |
 | `--allow-private` | | Let a public site lead the scan to private addresses (see [Private addresses](#private-addresses)) |
 | `-A, --user-agent <STRING>` | `zss/<version>` | What to send as the User-Agent header |
 | `--rules <PATH>` | | Read more rules from a TOML file (see [Rules](#rules)); may be given more than once |
@@ -85,7 +88,9 @@ a comment.
 
 `zss` requests what a browser would: the target's page, following up to 10
 redirects, and then the scripts the page loads. It does not probe other paths,
-and it runs nothing it downloads. From the responses it reads:
+and it runs nothing it downloads. With `--follow-apis` it also requests the
+front page of the API hosts that the site's code calls. From the responses it
+reads:
 
 | Source | Examples |
 |---|---|
@@ -118,15 +123,77 @@ messages, and the names a framework or build tool keeps.
 
 `--no-scripts` skips all this and makes one request per target.
 
+### API hosts
+
+The page of a site built as an application says little about its backend. The
+server that sent the page may be a CDN handing out files, while the work is
+done by an API on another host, which the page's code calls. `--follow-apis`
+looks at those hosts as well:
+
+```
+$ zss planetscale.com --follow-apis
+╭─ planetscale.com ────────────────────────────────────────────────── 5 found ─╮
+│ Page      https://planetscale.com/                                           │
+│           200 OK, 16 of 18 scripts read                                      │
+│ Frontend  React 19.3.1   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  98%                           │
+│ CDN       Cloudflare     ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
+│ API       https://api.planetscale.com/                                       │
+│           200 OK, named in the page                                          │
+│ Backend   Ruby on Rails  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  98%                           │
+│           Ruby           ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  98%                           │
+│ Hosting   AWS            ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░░░░  80%                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+What is found at a host is listed under it and is about that host. It is not
+merged into the site's own list.
+
+- The hosts are the ones in addresses written into the page and into the
+  scripts that were read: `https://api.example.com/v1/users`,
+  `wss://live.example.com`.
+- A host is followed when it belongs to the site and is used as an API.
+  - It belongs to the site when it is under the same registered domain:
+    `api.example.com` for `www.example.com`. The public suffix list decides
+    what that is, so two sites under `github.io` or `vercel.app` are not each
+    other's.
+  - It is used as an API when a label of its name says so (`api`, `api-eu`,
+    `graphql`, `gateway`, `backend` and the like), when it is called under a
+    path such as `/api`, `/graphql` or `/v2`, or when it is spoken to over a
+    WebSocket. The site's own host on another port counts too, as on a
+    developer's machine: `localhost:8080` for `localhost:3000`.
+- Only the front page (`/`) of such a host is requested, once. Most APIs have
+  nothing there and answer with 404 or 401, and the headers and cookies that
+  come with the refusal are what is read. No scripts are fetched for the host
+  and nothing is followed from it.
+- A redirect within the host is followed. One that leads to another host,
+  which is usually the site or its documentation, is not: what runs there is
+  not what runs the API. The card says where it pointed (`sent on to …`), and
+  the host is judged by what it sent with the redirect.
+- At most 3 hosts are followed per site, the likeliest first.
+  `--follow-limit` changes that, and a note says when there were more.
+- API hosts on other sites are not followed. Those are mostly services the
+  site buys, and what runs them says nothing about the site. A note names
+  them, which says something by itself: a site that calls `api.sanity.io`
+  keeps its content in Sanity. One of them may still be the site's own
+  backend, on a hosting platform's domain or on a second domain of the same
+  company. To look at it, scan it as a target: `zss shop-api.onrender.com`.
+- The hosts share the target's `--timeout`. One that cannot be reached is
+  shown with the reason under its address, and the target still counts as
+  scanned.
+
+An API on the same host as the page, under a path like `/api/`, is not another
+host: the page's own response already shows what that server sends.
+
 ### Private addresses
 
-A redirect says where to go next, and a page names the scripts to fetch, so the
-site being scanned chooses where `zss` connects. A site on the public internet
-could point it at `localhost` or at a device on your network. Browsers refuse
-that, and so does `zss`: when the target is on a public address, a redirect to a
-private one stops the scan with an error, and scripts on private addresses are
-not fetched (a note says how many). Names are checked as they are resolved, so
-one that resolves to a private address is refused the same way.
+A redirect says where to go next, and a page names the scripts to fetch and
+the hosts its code calls, so the site being scanned chooses where `zss`
+connects. A site on the public internet could point it at `localhost` or at a
+device on your network. Browsers refuse that, and so does `zss`: when the
+target is on a public address, a redirect to a private one stops the scan with
+an error, and scripts and API hosts on private addresses are left alone (a note
+says how many). Names are checked as they are resolved, so one that resolves to
+a private address is refused the same way.
 
 A target that is itself on a private address, such as `localhost:3000` or a
 host on your intranet, is your own choice, and is scanned in full.
@@ -283,7 +350,8 @@ before and after.
   target again replaces its file.
 - A snapshot holds everything the server sent: every response's headers,
   **including the cookies it set**, the page, the scripts that were read, and
-  the certificate's details. Treat a snapshot of a private site like the site
+  the certificate's details. With `--follow-apis` it holds the same for each
+  host that was followed. Treat a snapshot of a private site like the site
   itself.
 - Most snapshots are under a megabyte. A site with large scripts comes to
   several, and the limits on what is read put the ceiling near 20 MiB.
@@ -293,6 +361,9 @@ before and after.
   the `.json` files. `--min-confidence`, `--explain`, `--output` and `--rules`
   apply as they do to a scan; the options about requests have nothing to act
   on.
+- A replay shows the API hosts that were followed when the snapshot was taken.
+  It cannot follow others, which is why `--follow-apis` is refused with
+  `--replay`: to see the hosts of a site, scan it with `--follow-apis`.
 - A replayed report is the report the scan gave, as long as the rules are the
   same: the certificate's `days_left`, for one, is as it was on the day of the
   scan.
@@ -308,6 +379,9 @@ before and after.
 A page that answers with an error status, such as 403 or 404, counts as
 scanned. Its report carries a note, because what was examined is the error
 page, which may come from a firewall or CDN in front of the site.
+
+An API host that could not be reached does not change the exit code: the
+target was scanned, and the card says what became of the host.
 
 An unusable target on the command line is a usage error. An unusable line in a
 targets file becomes an `error` result, and the rest of the file is still
@@ -328,11 +402,14 @@ exits with 2.
   turned off by setting `NO_COLOR`.
 - **`table`**: one row per technology, plus a row for each note, for each
   target with nothing recognised, and for each target that could not be
-  scanned.
+  scanned. When API hosts were followed, a `VIA` column names the host a row
+  is about; it is empty on the rows about the site itself.
 - **`json`**: an array with one object per target, holding everything the scan
   found: the addresses requested and reached, the status, how many scripts the
   page lists and how many were read, every technology with its evidence, and
-  the certificate.
+  the certificate. With `--follow-apis`, `apis` is an array with the same for
+  each host that was followed, and where the host is named (`named_in`);
+  without it, `apis` is `null`.
 
 Cards and tables replace control characters and text-direction marks in
 anything the server sent with `�`, so a site cannot write escape sequences to
@@ -343,6 +420,16 @@ JSON requires.
 
 - Only what is visible in one page load is seen. A backend that sets no
   telling header or cookie is not found, which is common behind a CDN.
+  `--follow-apis` finds some of those, when the backend is on a host of its
+  own that the page's code names.
+- An API host is found only if its address is written out in the page or in a
+  script that was read. One that is put together as the code runs, or named
+  only in a script past the first 16, is missed.
+- A host under the site's domain is not always the site's backend. On the
+  domain of a large company it may belong to another product; the card says
+  which file names it.
+- Only the front page of an API host is requested, so a backend that shows
+  itself only where its API answers is not found there.
 - Scripts are read, not run. What a page loads only once its code runs (most of
   a large application, and everything on a page that starts from a loader
   script) is not seen, nor is anything past the first 16 scripts.

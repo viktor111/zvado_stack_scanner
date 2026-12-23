@@ -316,7 +316,7 @@ impl<'a> Facts<'a> {
 
 /// The file a script's address ends in, which is the name a reader knows it
 /// by.
-fn file_name(address: &str) -> String {
+pub fn file_name(address: &str) -> String {
     let path = address.split(['?', '#']).next().unwrap_or(address);
     let name = path
         .trim_end_matches('/')

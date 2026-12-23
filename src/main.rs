@@ -1,5 +1,6 @@
 //! Scans websites and reports the technology stack they appear to run on.
 
+mod apis;
 mod cert;
 mod detect;
 mod fetch;
@@ -44,8 +45,10 @@ const MAX_QUOTED_TARGET: usize = 80;
 /// with a confidence score.
 ///
 /// Only what a browser would load is requested: the page, and the scripts
-/// it names. Everything is inferred from what the server sends back, so a
-/// result is an informed guess, and a site can hide or fake what it runs on.
+/// it names. --follow-apis adds the front page of each API host that the
+/// site's code calls. Everything is inferred from what the servers send
+/// back, so a result is an informed guess, and a site can hide or fake what
+/// it runs on.
 ///
 /// Exits with 0 when every target was scanned, 1 when any could not be, and
 /// 2 on a usage error.
@@ -60,8 +63,8 @@ struct Cli {
     #[arg(short, long, value_name = "PATH")]
     file: Option<PathBuf>,
 
-    /// Seconds allowed per attempt for a target: its redirects, its page and
-    /// the page's scripts
+    /// Seconds allowed per attempt for a target: its redirects, its page,
+    /// the page's scripts, and the hosts followed from it
     #[arg(short, long, default_value_t = 10, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
     timeout: u64,
 
@@ -90,9 +93,18 @@ struct Cli {
     no_scripts: bool,
 
     /// Let a site on the public internet lead the scan to private addresses,
-    /// by a redirect or by the scripts it loads
+    /// by a redirect, by the scripts it loads or by the hosts it names
     #[arg(long)]
     allow_private: bool,
+
+    /// Also visit the API hosts that the site's code calls, to see what the
+    /// backend runs on. Only hosts on the site's own domain are followed
+    #[arg(long, conflicts_with = "replay")]
+    follow_apis: bool,
+
+    /// Most API hosts followed from one site
+    #[arg(long, default_value_t = 3, value_name = "N", requires = "follow_apis", value_parser = clap::value_parser!(u64).range(1..))]
+    follow_limit: u64,
 
     /// What to send as the User-Agent header
     #[arg(short = 'A', long, value_name = "STRING", default_value = concat!("zss/", env!("CARGO_PKG_VERSION")))]
@@ -259,6 +271,9 @@ fn scanner(cli: &Cli, rules: Arc<Rules>) -> Result<Arc<Scanner>> {
         insecure: cli.insecure,
         scripts: !cli.no_scripts,
         allow_private: cli.allow_private,
+        follow_apis: cli
+            .follow_apis
+            .then(|| usize::try_from(cli.follow_limit).unwrap_or(usize::MAX)),
     })
     .context("cannot set up the HTTP client (is --user-agent printable text?)")?;
     Ok(Arc::new(Scanner::new(
@@ -396,6 +411,26 @@ mod tests {
         // unless asked otherwise.
         assert!(!cli.no_scripts && !cli.allow_private);
         assert_eq!(cli.user_agent, concat!("zss/", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn api_hosts_are_followed_only_when_asked() {
+        let cli = parse(&["site.test"]).unwrap();
+        assert!(!cli.follow_apis);
+
+        let cli = parse(&["site.test", "--follow-apis"]).unwrap();
+        assert!(cli.follow_apis);
+        assert_eq!(cli.follow_limit, 3);
+
+        let cli = parse(&["site.test", "--follow-apis", "--follow-limit", "8"]).unwrap();
+        assert_eq!(cli.follow_limit, 8);
+
+        // A limit says nothing without what it limits, and none is no limit.
+        assert!(parse(&["site.test", "--follow-limit", "8"]).is_err());
+        assert!(parse(&["site.test", "--follow-apis", "--follow-limit", "0"]).is_err());
+        // A replay requests nothing: it shows what was followed when the
+        // snapshot was taken.
+        assert!(parse(&["--replay", "kept", "--follow-apis"]).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ use tokio::net::TcpListener;
 use crate::cert::CertInfo;
 use crate::detect::Detection;
 use crate::rules::Category;
-use crate::scan::Report;
+use crate::scan::{Api, Report};
 use crate::snapshot::{Hop, Script, Snapshot};
 use crate::target::Target;
 
@@ -32,6 +32,7 @@ pub fn snapshot(headers: &[(&str, &str)], body: &str) -> Snapshot {
         certificate: None,
         scripts: Vec::new(),
         script_count: None,
+        apis: None,
     }
 }
 
@@ -94,6 +95,24 @@ pub fn report_with(target: &str, technologies: Vec<Detection>) -> Report {
         hidden: 0,
         notes: Vec::new(),
         scripts: None,
+        apis: None,
+        certificate: None,
+        error: None,
+    }
+}
+
+/// A host followed from a site's code that answered with `technologies`.
+pub fn api(url: &str, named_in: &str, technologies: Vec<Detection>) -> Api {
+    Api {
+        url: url.to_string(),
+        named_in: named_in.to_string(),
+        final_url: Some(url.to_string()),
+        status: Some(200),
+        redirects: 0,
+        redirects_to: None,
+        address: Some("192.0.2.20:443".to_string()),
+        technologies,
+        hidden: 0,
         certificate: None,
         error: None,
     }

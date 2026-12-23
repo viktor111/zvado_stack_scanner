@@ -13,7 +13,7 @@ use ::time::OffsetDateTime;
 use ::time::format_description::well_known::Rfc3339;
 use serde::{Deserialize, Serialize};
 
-use crate::snapshot::Snapshot;
+use crate::snapshot::{Outcome, Snapshot};
 use crate::target::Target;
 
 /// How the files are laid out. Raised when a change would make a newer file
@@ -187,23 +187,37 @@ pub fn load(path: &Path) -> Result<(Target, Snapshot), String> {
     let target = Target::parse(&kept.url)
         .map_err(|reason| format!("not a snapshot: its address cannot be scanned: {reason}"))?;
     let mut snapshot = kept.snapshot;
-    if snapshot.hops.is_empty() {
-        return Err("not a snapshot: it records no response".to_string());
-    }
-    // The rules look headers up by their names in lower case, which is how
-    // zss writes them. A file put together by hand may not.
-    for hop in &mut snapshot.hops {
-        for (name, _) in &mut hop.headers {
-            name.make_ascii_lowercase();
+    tidy(&mut snapshot)?;
+    for followed in snapshot.apis.iter_mut().flat_map(|apis| &mut apis.followed) {
+        if let Outcome::Answered(answer) = &mut followed.outcome {
+            tidy(answer)?;
+            // Following goes one step from the page, and no further.
+            answer.apis = None;
         }
     }
     Ok((target, snapshot))
 }
 
+/// Puts what was read into the shape that zss writes, which the rest of the
+/// program counts on. Fails if it cannot be.
+fn tidy(snapshot: &mut Snapshot) -> Result<(), String> {
+    if snapshot.hops.is_empty() {
+        return Err("not a snapshot: it records no response".to_string());
+    }
+    // The rules look headers up by their names in lower case. A file put
+    // together by hand may not have them so.
+    for hop in &mut snapshot.hops {
+        for (name, _) in &mut hop.headers {
+            name.make_ascii_lowercase();
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::ScriptCount;
+    use crate::snapshot::{Apis, Followed, ScriptCount};
     use crate::testing::{Scratch, certificate, page, script, snapshot};
 
     fn target(input: &str) -> Target {
@@ -241,6 +255,26 @@ mod tests {
         visit.script_count = Some(ScriptCount {
             listed: 3,
             refused: 1,
+        });
+        visit.apis = Some(Apis {
+            followed: vec![
+                Followed {
+                    url: "https://api.site.test/".into(),
+                    named_in: "app.js".into(),
+                    outcome: Outcome::Answered(Box::new(snapshot(
+                        &[("x-powered-by", "Express")],
+                        "Cannot GET /",
+                    ))),
+                },
+                Followed {
+                    url: "https://live.site.test/".into(),
+                    named_in: "the page".into(),
+                    outcome: Outcome::Failed("timed out after 10s".into()),
+                },
+            ],
+            over_limit: 2,
+            refused: 1,
+            elsewhere: vec!["api.payments.test".into()],
         });
         visit
     }
@@ -542,5 +576,46 @@ mod tests {
                 ("x-powered-by".to_string(), "Express".to_string())
             ]
         );
+        // Like a snapshot saved before hosts could be followed, it says
+        // nothing of them.
+        assert_eq!(read.apis, None);
+    }
+
+    #[test]
+    fn what_a_followed_host_sent_is_held_to_the_same_shape() {
+        // Without a response, there is nothing to judge.
+        let reason = refused(&saved_with(|json| {
+            json["snapshot"]["apis"]["followed"][0]["outcome"]["answered"]["hops"] =
+                serde_json::json!([]);
+        }));
+        assert_eq!(reason, "not a snapshot: it records no response");
+
+        let scratch = Scratch::new();
+        let content = saved_with(|json| {
+            let answer = &mut json["snapshot"]["apis"]["followed"][0]["outcome"]["answered"];
+            answer["hops"][0]["headers"] = serde_json::json!([["X-Powered-By", "Express"]]);
+            // A file cannot make following go further than a scan does.
+            answer["apis"] = serde_json::json!({
+                "followed": [{
+                    "url": "https://deeper.site.test/",
+                    "named_in": "the page",
+                    "outcome": {"failed": "never asked"}
+                }],
+                "over_limit": 0,
+                "refused": 0,
+                "elsewhere": []
+            });
+        });
+        let (_, read) = load(&scratch.write("x.json", &content)).unwrap();
+
+        let apis = read.apis.unwrap();
+        let Outcome::Answered(answer) = &apis.followed[0].outcome else {
+            panic!("the answer was lost");
+        };
+        assert_eq!(
+            answer.page().headers,
+            [("x-powered-by".to_string(), "Express".to_string())]
+        );
+        assert_eq!(answer.apis, None);
     }
 }

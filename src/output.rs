@@ -139,10 +139,10 @@ fn card(out: &mut String, report: &Report, card_width: usize, style: Style) {
     let color = style.color;
     let (frame_tone, badge) = if report.error.is_some() {
         (Tone::Bad, "error".to_string())
-    } else if report.technologies.is_empty() {
+    } else if report.found() == 0 {
         (Tone::Fair, "nothing found".to_string())
     } else {
-        (Tone::Good, format!("{} found", report.technologies.len()))
+        (Tone::Good, format!("{} found", report.found()))
     };
     let tone = |text: &str| Paint::Tone(frame_tone).apply(text, color);
     let inner = card_width - 4;
@@ -225,12 +225,84 @@ fn card_rows(report: &Report, inner: usize, explain: bool) -> Vec<Row> {
         rows.push(row("", vec![span(&answer, paint)]));
     }
 
-    if report.technologies.is_empty() {
+    // One set of columns for the whole card, so that the bars line up from
+    // the site's own technologies to those of the hosts it led to.
+    let followed = report.followed();
+    let listed = report
+        .technologies
+        .iter()
+        .chain(followed.iter().flat_map(|api| &api.technologies));
+    let columns = Columns::for_card(listed, room);
+    technology_rows(&mut rows, &report.technologies, &columns, explain);
+
+    if report.apis.is_some() && followed.is_empty() {
+        let none = "no API host of the site's own is named in its code";
+        rows.extend(wrapped_rows("API", none, room, Paint::Dim));
+    }
+    for api in followed {
+        rows.push(row(
+            "API",
+            vec![plain(&shorten_middle(&clean(&api.url), room))],
+        ));
+        let named = format!("named in {}", api.named_in);
+        match (&api.error, api.status) {
+            (Some(error), _) => {
+                let unreached = format!("{error}, {named}");
+                rows.extend(wrapped_rows("", &unreached, room, Paint::Tone(Tone::Fair)));
+            }
+            (None, Some(status)) => {
+                let mut answer = status_line(status);
+                match api.redirects {
+                    0 => {}
+                    1 => answer.push_str(", after 1 redirect"),
+                    count => answer.push_str(&format!(", after {count} redirects")),
+                }
+                // An API seldom has a front page, so an error status here
+                // is nothing to remark on.
+                let answer = format!("{answer}, {named}");
+                rows.extend(wrapped_rows("", &answer, room, Paint::Dim));
+                if let Some(elsewhere) = &api.redirects_to {
+                    const SENT: &str = "sent on to ";
+                    let elsewhere = shorten_middle(&clean(elsewhere), room - SENT.len());
+                    rows.push(row("", vec![dim(&format!("{SENT}{elsewhere}"))]));
+                }
+                technology_rows(&mut rows, &api.technologies, &columns, explain);
+            }
+            (None, None) => rows.push(row("", vec![dim(&named)])),
+        }
+    }
+
+    match report.hidden_in_all() {
+        0 => {}
+        hidden => {
+            let hint = match hidden {
+                1 => "1 less likely match is not shown; --min-confidence 0 shows it".to_string(),
+                count => format!(
+                    "{count} less likely matches are not shown; --min-confidence 0 shows them"
+                ),
+            };
+            rows.extend(wrapped_rows("", &hint, room, Paint::Dim));
+        }
+    }
+    for note in &report.notes {
+        rows.extend(wrapped_rows("Note", note, room, Paint::Plain));
+    }
+    rows
+}
+
+/// The rows that list `technologies`, each category named once, or the row
+/// that says there are none.
+fn technology_rows(
+    rows: &mut Vec<Row>,
+    technologies: &[Detection],
+    columns: &Columns,
+    explain: bool,
+) {
+    if technologies.is_empty() {
         rows.push(row("Stack", vec![plain("nothing recognised")]));
     }
-    let columns = Columns::for_card(&report.technologies, room);
     let mut category = None;
-    for detection in &report.technologies {
+    for detection in technologies {
         let label = if category == Some(detection.category) {
             ""
         } else {
@@ -244,20 +316,6 @@ fn card_rows(report: &Report, inner: usize, explain: bool) -> Vec<Row> {
             }
         }
     }
-
-    if report.hidden > 0 {
-        let hint = match report.hidden {
-            1 => "1 less likely match is not shown; --min-confidence 0 shows it".to_string(),
-            count => {
-                format!("{count} less likely matches are not shown; --min-confidence 0 shows them")
-            }
-        };
-        rows.extend(wrapped_rows("", &hint, room, Paint::Dim));
-    }
-    for note in &report.notes {
-        rows.extend(wrapped_rows("Note", note, room, Paint::Plain));
-    }
-    rows
 }
 
 /// What the filled part of a bar is drawn with. Not the full block: that
@@ -287,9 +345,8 @@ struct Columns {
 impl Columns {
     /// Columns for listing `detections` in `room` columns. Names get what
     /// the longest needs; on a narrow card the bar gives way first.
-    fn for_card(detections: &[Detection], room: usize) -> Self {
+    fn for_card<'a>(detections: impl Iterator<Item = &'a Detection>, room: usize) -> Self {
         let wanted = detections
-            .iter()
             .map(|detection| width(&title(detection)))
             .max()
             .unwrap_or(0)
@@ -336,12 +393,9 @@ impl Columns {
     }
 }
 
-/// One row per technology found, per note on a target, and per target that
-/// has nothing to show.
+/// One row per technology found, per note on a target, and per target or
+/// followed host that has nothing to show.
 pub fn table(reports: &[Report], style: Style) -> String {
-    const CATEGORY_COLUMN: usize = 1;
-    const CONFIDENCE_COLUMN: usize = 4;
-
     /// What a row stands for, which decides its colours.
     #[derive(Clone, Copy)]
     enum Kind {
@@ -351,77 +405,100 @@ pub fn table(reports: &[Report], style: Style) -> String {
         Error,
     }
 
-    let mut rows: Vec<(Kind, Vec<String>)> = Vec::new();
+    /// A row: what it stands for, the host it was seen through if that is
+    /// not the target itself, and what goes in the category, technology,
+    /// version, confidence and detail columns.
+    struct Line {
+        kind: Kind,
+        target: String,
+        via: String,
+        cells: [String; 5],
+    }
+
+    let blank = String::new;
+    let found = |detection: &Detection| {
+        let detail = if style.explain {
+            clean(&detection.evidence.join("; "))
+        } else {
+            blank()
+        };
+        (
+            Kind::Found(detection.confidence),
+            [
+                detection.category.label().to_string(),
+                clean(&detection.name),
+                clean(detection.version.as_deref().unwrap_or_default()),
+                format!("{}%", detection.confidence),
+                detail,
+            ],
+        )
+    };
+    let remark =
+        |word: &str, text: &str| [word.to_string(), blank(), blank(), blank(), clean(text)];
+    let nothing = || (Kind::Nothing, remark("-", "nothing recognised"));
+
+    let mut lines: Vec<Line> = Vec::new();
     for report in reports {
         let target = clean(&report.target);
-        let blank = String::new;
+        let mut push = |via: &str, (kind, cells): (Kind, [String; 5])| {
+            lines.push(Line {
+                kind,
+                target: target.clone(),
+                via: via.to_string(),
+                cells,
+            });
+        };
         if let Some(error) = &report.error {
-            rows.push((
-                Kind::Error,
-                vec![
-                    target,
-                    "error".into(),
-                    blank(),
-                    blank(),
-                    blank(),
-                    clean(error),
-                ],
-            ));
+            push("", (Kind::Error, remark("error", error)));
             continue;
         }
         if report.technologies.is_empty() {
-            rows.push((
-                Kind::Nothing,
-                vec![
-                    target.clone(),
-                    "-".into(),
-                    blank(),
-                    blank(),
-                    blank(),
-                    "nothing recognised".into(),
-                ],
-            ));
+            push("", nothing());
         }
         for detection in &report.technologies {
-            let detail = if style.explain {
-                clean(&detection.evidence.join("; "))
-            } else {
-                blank()
-            };
-            rows.push((
-                Kind::Found(detection.confidence),
-                vec![
-                    target.clone(),
-                    detection.category.label().to_string(),
-                    clean(&detection.name),
-                    clean(detection.version.as_deref().unwrap_or_default()),
-                    format!("{}%", detection.confidence),
-                    detail,
-                ],
-            ));
+            push("", found(detection));
+        }
+        for api in report.followed() {
+            let via = clean(&host_of(&api.url));
+            if let Some(error) = &api.error {
+                push(&via, (Kind::Error, remark("error", error)));
+                continue;
+            }
+            if api.technologies.is_empty() {
+                push(&via, nothing());
+            }
+            for detection in &api.technologies {
+                push(&via, found(detection));
+            }
         }
         for note in &report.notes {
-            rows.push((
-                Kind::Note,
-                vec![
-                    target.clone(),
-                    "note".into(),
-                    blank(),
-                    blank(),
-                    blank(),
-                    clean(note),
-                ],
-            ));
+            push("", (Kind::Note, remark("note", note)));
         }
     }
 
-    let mut headers = vec!["TARGET", "CATEGORY", "TECHNOLOGY", "VERSION", "CONFIDENCE"];
-    let detailed = rows
-        .iter()
-        .any(|(_, cells)| cells.last().is_some_and(|detail| !detail.is_empty()));
+    // The columns that have nothing in them in any row are left out.
+    let followed = lines.iter().any(|line| !line.via.is_empty());
+    let detailed = lines.iter().any(|line| !line.cells[4].is_empty());
+    let mut headers = vec!["TARGET"];
+    if followed {
+        headers.push("VIA");
+    }
+    headers.extend(["CATEGORY", "TECHNOLOGY", "VERSION", "CONFIDENCE"]);
     if detailed {
         headers.push("DETAIL");
     }
+    let rows: Vec<(Kind, Vec<&str>)> = lines
+        .iter()
+        .map(|line| {
+            let mut cells = vec![line.target.as_str()];
+            if followed {
+                cells.push(&line.via);
+            }
+            let shown = if detailed { 5 } else { 4 };
+            cells.extend(line.cells[..shown].iter().map(String::as_str));
+            (line.kind, cells)
+        })
+        .collect();
 
     let mut widths: Vec<usize> = headers.iter().map(|header| width(header)).collect();
     for (_, cells) in &rows {
@@ -437,10 +514,10 @@ pub fn table(reports: &[Report], style: Style) -> String {
             if i > 0 {
                 text.push_str("  ");
             }
-            let paint = match kind {
-                Some(Kind::Error) if i == CATEGORY_COLUMN => Paint::Tone(Tone::Bad),
-                Some(Kind::Note) if i == CATEGORY_COLUMN => Paint::Tone(Tone::Fair),
-                Some(Kind::Found(confidence)) if i == CONFIDENCE_COLUMN => {
+            let paint = match (kind, headers[i]) {
+                (Some(Kind::Error), "CATEGORY") => Paint::Tone(Tone::Bad),
+                (Some(Kind::Note), "CATEGORY") => Paint::Tone(Tone::Fair),
+                (Some(Kind::Found(confidence)), "CONFIDENCE") => {
                     Tone::of(confidence).map_or(Paint::Plain, Paint::Tone)
                 }
                 _ => Paint::Plain,
@@ -456,12 +533,24 @@ pub fn table(reports: &[Report], style: Style) -> String {
 
     line(&headers, None);
     for (kind, cells) in &rows {
-        let cells: Vec<&str> = cells.iter().map(String::as_str).collect();
-        line(&cells, Some(*kind));
+        line(cells, Some(*kind));
     }
     out.push('\n');
     out.push_str(&summary(reports, style.replayed));
     out
+}
+
+/// The host of `address`, with its port if it gives one, which is the name
+/// a followed host goes by in a table.
+fn host_of(address: &str) -> String {
+    match reqwest::Url::parse(address) {
+        Ok(url) => match (url.host_str(), url.port()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_string(),
+            (None, _) => address.to_string(),
+        },
+        Err(_) => address.to_string(),
+    }
 }
 
 pub fn json(reports: &[Report]) -> String {
@@ -475,7 +564,7 @@ fn summary(reports: &[Report], replayed: bool) -> String {
         1 => format!("1 {one}"),
         _ => format!("{number} {many}"),
     };
-    let found: usize = reports.iter().map(|r| r.technologies.len()).sum();
+    let found: usize = reports.iter().map(Report::found).sum();
     let failed = reports.iter().filter(|r| r.error.is_some()).count();
     let (what, done, undone) = if replayed {
         let what = count(reports.len(), "snapshot", "snapshots");
@@ -520,7 +609,8 @@ fn fit(spans: &[Span], room: usize, color: bool) -> (String, usize) {
 mod tests {
     use super::*;
     use crate::rules::Category::{Backend, Cdn, Frontend, Server};
-    use crate::testing::{detection, report_with};
+    use crate::scan::Api;
+    use crate::testing::{api, detection, report_with};
 
     const PLAIN: Style = Style {
         color: false,
@@ -1099,6 +1189,268 @@ http://other.test:8080/app  CDN       Cloudflare           99%
         assert_eq!(parsed[1]["error"], "timed out after 10s");
         assert_eq!(parsed[1]["technologies"], serde_json::json!([]));
         assert!(out.ends_with("]\n"));
+    }
+
+    /// The site of `a_stack`, having led to an API host that answered, one
+    /// that sent the scan elsewhere, and one that could not be reached.
+    fn a_stack_with_apis() -> Report {
+        let mut report = a_stack();
+        report.apis = Some(vec![
+            Api {
+                status: Some(404),
+                ..api(
+                    "https://api.site.test/",
+                    "main-4f2a91.js",
+                    vec![
+                        detection("ASP.NET Core", Backend, None, 85),
+                        detection("Kestrel", Server, None, 99),
+                    ],
+                )
+            },
+            Api {
+                status: Some(301),
+                redirects_to: Some("https://docs.site.test/graphql".into()),
+                ..api("https://graphql.site.test/", "the page", Vec::new())
+            },
+            Api {
+                final_url: None,
+                status: None,
+                address: None,
+                error: Some("timed out after 10s (--timeout allows more)".into()),
+                ..api("https://live.site.test:8443/", "main-4f2a91.js", Vec::new())
+            },
+        ]);
+        report
+    }
+
+    #[test]
+    fn card_lists_what_each_followed_host_runs_on() {
+        let lines = card_lines(a_stack_with_apis(), 60, PLAIN);
+
+        // Counted with what the site itself runs on.
+        assert_eq!(
+            lines[0],
+            "╭─ site.test ──────────────────────────────────── 6 found ─╮"
+        );
+        assert_eq!(
+            card_text(a_stack_with_apis(), 60, PLAIN),
+            [
+                "Page      https://site.test/",
+                "          200 OK",
+                "Frontend  React 18.2.0  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  96%",
+                "          Next.js       ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  93%",
+                "Backend   Express       ▇▇▇▇▇▇▇▇▇▇▇▇░░░░░░░░  61%",
+                "Server    nginx 1.25.3  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%",
+                "API       https://api.site.test/",
+                "          404 Not Found, named in main-4f2a91.js",
+                "Backend   ASP.NET Core  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░░░  85%",
+                "Server    Kestrel       ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%",
+                "API       https://graphql.site.test/",
+                "          301 Moved Permanently, named in the page",
+                "          sent on to https://docs.site.test/graphql",
+                "Stack     nothing recognised",
+                "API       https://live.site.test:8443/",
+                "          timed out after 10s (--timeout allows more),",
+                "          named in main-4f2a91.js",
+            ]
+        );
+        assert_card_is_rectangular(&lines, 60);
+    }
+
+    #[test]
+    fn a_card_with_followed_hosts_fits_any_width() {
+        for columns in [MIN_CARD_WIDTH, 44, 60, 80, MAX_CARD_WIDTH] {
+            for style in [PLAIN, EXPLAINED] {
+                let lines = card_lines(a_stack_with_apis(), columns, style);
+                assert_card_is_rectangular(&lines, columns);
+            }
+        }
+
+        // Where the host sent the scan keeps both its ends.
+        let text = card_text(a_stack_with_apis(), 44, PLAIN);
+        assert!(
+            text.contains(&"          sent on to https://d…t/graphql".to_string()),
+            "{text:#?}"
+        );
+    }
+
+    #[test]
+    fn the_columns_of_a_card_fit_the_followed_hosts_too() {
+        let mut report = report_with("site.test", vec![detection("React", Frontend, None, 96)]);
+        report.apis = Some(vec![api(
+            "https://api.site.test/",
+            "the page",
+            vec![detection("Ruby on Rails", Backend, Some("7.1"), 85)],
+        )]);
+
+        assert_eq!(
+            card_text(report, 60, PLAIN),
+            [
+                "Page      https://site.test/",
+                "          200 OK",
+                "Frontend  React              ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  96%",
+                "API       https://api.site.test/",
+                "          200 OK, named in the page",
+                "Backend   Ruby on Rails 7.1  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░░░  85%",
+            ]
+        );
+    }
+
+    #[test]
+    fn evidence_is_listed_for_followed_hosts_as_well() {
+        let text = card_text(a_stack_with_apis(), 60, EXPLAINED);
+
+        let at = text
+            .iter()
+            .position(|line| line.starts_with("Backend   ASP.NET Core"))
+            .unwrap();
+        assert_eq!(text[at + 1], "            header x-made-with: ASP.NET Core");
+    }
+
+    #[test]
+    fn a_card_says_when_there_was_no_host_to_follow() {
+        let mut report = a_stack();
+        report.apis = Some(Vec::new());
+
+        let text = card_text(report, 60, PLAIN);
+
+        assert_eq!(
+            text[text.len() - 2..],
+            [
+                "API       no API host of the site's own is named in its",
+                "          code",
+            ]
+        );
+        // And nothing, when following was not asked for.
+        let text = card_text(a_stack(), 60, PLAIN);
+        assert!(
+            !text.iter().any(|line| line.starts_with("API")),
+            "{text:#?}"
+        );
+    }
+
+    #[test]
+    fn matches_left_out_at_followed_hosts_are_counted_with_the_rest() {
+        let mut report = a_stack_with_apis();
+        report.hidden = 1;
+        report.apis.as_mut().unwrap()[0].hidden = 2;
+
+        let text = card_text(report, 60, PLAIN);
+
+        assert_eq!(
+            text[text.len() - 2..],
+            [
+                "          3 less likely matches are not shown;",
+                "          --min-confidence 0 shows them",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_card_is_green_when_only_a_followed_host_showed_something() {
+        let mut report = report_with("site.test", Vec::new());
+        report.apis = Some(vec![api(
+            "https://api.site.test/",
+            "the page",
+            vec![detection("Express", Backend, None, 61)],
+        )]);
+
+        let lines = card_lines(report, 60, PLAIN);
+
+        assert!(lines[0].ends_with(" 1 found ─╮"), "{}", lines[0]);
+        assert!(lines.iter().any(|line| line.contains("nothing recognised")));
+    }
+
+    #[test]
+    fn table_names_the_host_each_technology_was_seen_at() {
+        let mut second = report_with("other.test", Vec::new());
+        second.technologies = vec![detection("Cloudflare", Cdn, None, 99)];
+
+        let out = table(&[a_stack_with_apis(), second], PLAIN);
+
+        assert_eq!(
+            out,
+            "\
+TARGET      VIA                  CATEGORY  TECHNOLOGY    VERSION  CONFIDENCE  DETAIL
+site.test                        Frontend  React         18.2.0   96%
+site.test                        Frontend  Next.js                93%
+site.test                        Backend   Express                61%
+site.test                        Server    nginx         1.25.3   99%
+site.test   api.site.test        Backend   ASP.NET Core           85%
+site.test   api.site.test        Server    Kestrel                99%
+site.test   graphql.site.test    -                                            nothing recognised
+site.test   live.site.test:8443  error                                        timed out after 10s (--timeout allows more)
+other.test                       CDN       Cloudflare             99%
+
+2 targets scanned: 7 technologies found
+"
+        );
+    }
+
+    #[test]
+    fn table_has_no_via_column_when_no_host_was_followed() {
+        let mut asked = a_stack();
+        asked.apis = Some(Vec::new());
+
+        let out = table(&[asked], PLAIN);
+
+        assert_eq!(
+            out.lines().next().unwrap(),
+            "TARGET     CATEGORY  TECHNOLOGY  VERSION  CONFIDENCE"
+        );
+    }
+
+    #[test]
+    fn json_holds_what_the_followed_hosts_showed() {
+        let out = json(&[a_stack_with_apis(), a_stack()]);
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        let apis = &parsed[0]["apis"];
+        assert_eq!(apis.as_array().unwrap().len(), 3);
+        assert_eq!(apis[0]["url"], "https://api.site.test/");
+        assert_eq!(apis[0]["named_in"], "main-4f2a91.js");
+        assert_eq!(apis[0]["final_url"], "https://api.site.test/");
+        assert_eq!(apis[0]["status"], 404);
+        assert_eq!(apis[0]["redirects"], 0);
+        assert_eq!(apis[0]["redirects_to"], serde_json::Value::Null);
+        assert_eq!(apis[0]["address"], "192.0.2.20:443");
+        assert_eq!(apis[0]["technologies"][0]["name"], "ASP.NET Core");
+        assert_eq!(apis[0]["technologies"][0]["category"], "backend");
+        assert_eq!(apis[0]["error"], serde_json::Value::Null);
+        assert_eq!(apis[1]["redirects_to"], "https://docs.site.test/graphql");
+        assert_eq!(
+            apis[2]["error"],
+            "timed out after 10s (--timeout allows more)"
+        );
+        assert_eq!(apis[2]["status"], serde_json::Value::Null);
+        // Not asked for is not the same as none found.
+        assert_eq!(parsed[1]["apis"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn text_from_a_followed_host_cannot_act_on_the_terminal() {
+        let mut report = a_stack();
+        report.apis = Some(vec![
+            Api {
+                redirects_to: Some("https://x.test/\x1b[2J".into()),
+                ..api(
+                    "https://api.site.test/\x1b[2J",
+                    "a\x1b[31m.js",
+                    vec![detection("Ex\x1b[2Jpress", Backend, Some("4\x07"), 61)],
+                )
+            },
+            Api {
+                error: Some("refused\x1b]0;title\x07".into()),
+                ..api("https://b.site.test/", "the\rpage", Vec::new())
+            },
+        ]);
+
+        for out in [
+            cards(std::slice::from_ref(&report), 60, EXPLAINED),
+            table(std::slice::from_ref(&report), EXPLAINED),
+        ] {
+            assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        }
     }
 
     #[test]

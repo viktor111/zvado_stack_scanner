@@ -13,10 +13,11 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
+use crate::apis;
 use crate::cert::CertInfo;
 use crate::guard::{self, PublicOnly};
 use crate::page::Page;
-use crate::snapshot::{Hop, Script, ScriptCount, Snapshot};
+use crate::snapshot::{Apis, Followed, Hop, Outcome, Script, ScriptCount, Snapshot};
 use crate::target::Target;
 
 /// Most redirects followed on the way to a page.
@@ -40,9 +41,16 @@ const SCRIPT_CONCURRENCY: usize = 6;
 /// Most redirects followed on the way to a script.
 const MAX_SCRIPT_REDIRECTS: usize = 3;
 
+/// Most that is read of what an API host answers, in bytes. What identifies
+/// its server is in the headers and at the start of an error page.
+const MAX_API_BODY: usize = 256 * 1024;
+
+/// API hosts of one site visited at the same time.
+const API_CONCURRENCY: usize = 6;
+
 pub struct Options {
-    /// Budget for one attempt at a target: every redirect, the page, and the
-    /// page's scripts.
+    /// Budget for one attempt at a target: every redirect, the page, the
+    /// page's scripts, and the hosts that are followed from it.
     pub timeout: Duration,
     pub user_agent: String,
     /// Visit servers whose certificate cannot be verified as well.
@@ -51,6 +59,9 @@ pub struct Options {
     pub scripts: bool,
     /// Let a site on the public internet lead to private addresses.
     pub allow_private: bool,
+    /// Visit the API hosts on a site that its code names, at most this many
+    /// of them, to see what answers there.
+    pub follow_apis: Option<usize>,
 }
 
 /// Why a target could not be visited.
@@ -59,6 +70,8 @@ pub struct Failure {
     pub message: String,
     /// Whether another attempt might go better.
     pub retryable: bool,
+    /// The host is on a private address, where a public site may not lead.
+    pub private: bool,
 }
 
 pub struct Fetcher {
@@ -69,6 +82,7 @@ pub struct Fetcher {
     public_only: Option<Client>,
     timeout: Duration,
     scripts: bool,
+    follow_apis: Option<usize>,
 }
 
 /// How one target is visited.
@@ -78,6 +92,8 @@ struct Visit {
     /// Whether what the site leads to is held to public addresses.
     guarded: bool,
     deadline: Instant,
+    /// What the deadline was set from, for saying so when it passes.
+    timeout: Duration,
 }
 
 impl Fetcher {
@@ -98,11 +114,13 @@ impl Fetcher {
             public_only,
             timeout: options.timeout,
             scripts: options.scripts,
+            follow_apis: options.follow_apis,
         })
     }
 
-    /// Requests the target's page, following redirects, and then the scripts
-    /// the page loads.
+    /// Requests the target's page, following redirects, then the scripts the
+    /// page loads, and then the API hosts that the page and its scripts
+    /// name, as far as each was asked for.
     pub async fn fetch(&self, target: &Target) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + self.timeout;
         // A target on a private address is the user's own choice, and so is
@@ -113,7 +131,7 @@ impl Fetcher {
                 let private = guard::reaches_private(&target.url);
                 match timeout_at(deadline, private).await {
                     Ok(private) => !private,
-                    Err(_) => return Err(self.timed_out()),
+                    Err(_) => return Err(timed_out(self.timeout)),
                 }
             }
         };
@@ -133,89 +151,195 @@ impl Fetcher {
             },
             guarded,
             deadline,
+            timeout: self.timeout,
         };
 
-        let mut url = target.url.clone();
-        let mut hops = Vec::new();
-        let response = loop {
-            let request = visit.client.get(url.clone()).send();
-            let response = match timeout_at(visit.deadline, request).await {
-                Ok(Ok(response)) => response,
-                Ok(Err(error)) if guard::refused(&error) => {
-                    return Err(if hops.is_empty() {
-                        private_target()
-                    } else {
-                        private_redirect(&url)
-                    });
-                }
-                Ok(Err(error)) => return Err(failure(&error)),
-                Err(_) => return Err(self.timed_out()),
-            };
-            hops.push(hop(&response));
+        let mut snapshot = load(&visit, target.url.clone(), MAX_BODY, Redirects::Anywhere).await?;
+        if self.scripts {
+            // The address came from a URL, so it is one.
+            let page_url = Url::parse(&snapshot.page().url).unwrap_or_else(|_| target.url.clone());
+            let (scripts, count) = fetch_scripts(&visit, &page_url, &snapshot.body).await;
+            snapshot.scripts = scripts;
+            snapshot.script_count = Some(count);
+        }
+        if let Some(limit) = self.follow_apis {
+            snapshot.apis = Some(follow_apis(&visit, &snapshot, limit).await);
+        }
+        Ok(snapshot)
+    }
+}
 
-            let Some(next) = redirect(&response) else {
-                break response;
-            };
-            if hops.len() > MAX_REDIRECTS {
-                return Err(Failure {
-                    message: format!("gave up after {MAX_REDIRECTS} redirects"),
-                    retryable: false,
+/// How far a redirect is followed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Redirects {
+    /// Wherever it leads, as a browser would.
+    Anywhere,
+    /// Only to the host that was asked. One that leads off it is taken as
+    /// the host's answer.
+    SameHost,
+}
+
+/// Requests `url`, following redirects as far as `redirects` says, and reads
+/// up to `max_body` bytes of what is there. The snapshot holds that one page
+/// and nothing it leads to.
+async fn load(
+    visit: &Visit,
+    mut url: Url,
+    max_body: usize,
+    redirects: Redirects,
+) -> Result<Snapshot, Failure> {
+    let asked = apis::place(&url);
+    let mut hops = Vec::new();
+    let response = loop {
+        let request = visit.client.get(url.clone()).send();
+        let response = match timeout_at(visit.deadline, request).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) if guard::refused(&error) => {
+                return Err(if hops.is_empty() {
+                    private_target()
+                } else {
+                    private_redirect(&url)
                 });
             }
-            if visit.guarded && guard::names_private_address(&next) {
-                return Err(private_redirect(&next));
+            Ok(Err(error)) => return Err(failure(&error)),
+            Err(_) => return Err(timed_out(visit.timeout)),
+        };
+        hops.push(hop(&response));
+
+        let Some(next) = redirect(&response) else {
+            break response;
+        };
+        if redirects == Redirects::SameHost && apis::place(&next) != asked {
+            break response;
+        }
+        if hops.len() > MAX_REDIRECTS {
+            return Err(Failure {
+                message: format!("gave up after {MAX_REDIRECTS} redirects"),
+                retryable: false,
+                private: false,
+            });
+        }
+        if visit.guarded && guard::names_private_address(&next) {
+            return Err(private_redirect(&next));
+        }
+        url = next;
+    };
+
+    let certificate = response
+        .extensions()
+        .get::<TlsInfo>()
+        .and_then(TlsInfo::peer_certificate)
+        .and_then(|der| CertInfo::from_der(der, unix_now()).ok());
+    let (body, end) = read(response, visit.deadline, limit(max_body)).await;
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let incomplete = match end {
+        End::Whole => None,
+        End::Limit => Some(format!(
+            "only the first {} of the page were examined",
+            if max_body >= 1024 * 1024 {
+                format!("{} MiB", max_body / (1024 * 1024))
+            } else {
+                format!("{} KiB", max_body / 1024)
             }
-            url = next;
-        };
+        )),
+        End::Broken(cause) => Some(format!(
+            "the page arrived incomplete ({cause}), so only part of it was examined"
+        )),
+        End::TimedOut => Some(
+            "the page did not finish arriving in time, so only part of it was examined".to_string(),
+        ),
+    };
 
-        let page_url = response.url().clone();
-        let certificate = response
-            .extensions()
-            .get::<TlsInfo>()
-            .and_then(TlsInfo::peer_certificate)
-            .and_then(|der| CertInfo::from_der(der, unix_now()).ok());
-        let (body, end) = read(response, visit.deadline, limit(MAX_BODY)).await;
-        let body = String::from_utf8_lossy(&body).into_owned();
-        let incomplete = match end {
-            End::Whole => None,
-            End::Limit => Some(format!(
-                "only the first {} MiB of the page were examined",
-                MAX_BODY / (1024 * 1024)
-            )),
-            End::Broken(cause) => Some(format!(
-                "the page arrived incomplete ({cause}), so only part of it was examined"
-            )),
-            End::TimedOut => Some(
-                "the page did not finish arriving in time, so only part of it was examined"
-                    .to_string(),
-            ),
-        };
+    Ok(Snapshot {
+        hops,
+        body,
+        incomplete,
+        certificate,
+        scripts: Vec::new(),
+        script_count: None,
+        apis: None,
+    })
+}
 
-        let (scripts, script_count) = if self.scripts {
-            let (scripts, count) = fetch_scripts(&visit, &page_url, &body).await;
-            (scripts, Some(count))
-        } else {
-            (Vec::new(), None)
-        };
+/// Visits the API hosts that the site's code names: the front page of each,
+/// at the same time, and nothing that those lead to in turn.
+///
+/// Many an API host has nothing at its front page but a redirect to the
+/// site or to its documentation. What runs there is not what runs the API,
+/// so such a redirect is kept as the host's answer and not followed.
+async fn follow_apis(visit: &Visit, snapshot: &Snapshot, limit: usize) -> Apis {
+    let Ok(page_url) = Url::parse(&snapshot.page().url) else {
+        return Apis::default();
+    };
+    let named = apis::named(
+        &page_url,
+        &snapshot.hops,
+        &snapshot.body,
+        &snapshot.scripts,
+        limit,
+    );
 
-        Ok(Snapshot {
-            hops,
-            body,
-            incomplete,
-            certificate,
-            scripts,
-            script_count,
-        })
+    let permits = Arc::new(Semaphore::new(API_CONCURRENCY));
+    let mut tasks = JoinSet::new();
+    for (index, candidate) in named.follow.into_iter().enumerate() {
+        let (visit, permits) = (visit.clone(), permits.clone());
+        tasks.spawn(async move {
+            let _permit = permits.acquire_owned().await.ok();
+            let outcome = if visit.guarded && guard::names_private_address(&candidate.url) {
+                Err(private_target())
+            } else {
+                load(
+                    &visit,
+                    candidate.url.clone(),
+                    MAX_API_BODY,
+                    Redirects::SameHost,
+                )
+                .await
+            };
+            (index, candidate, outcome)
+        });
     }
 
-    fn timed_out(&self) -> Failure {
-        Failure {
-            message: format!(
-                "timed out after {}s (--timeout allows more)",
-                self.timeout.as_secs_f32()
-            ),
-            retryable: true,
-        }
+    let mut visited = Vec::new();
+    let mut refused = 0;
+    while let Some(result) = tasks.join_next().await {
+        let Ok((index, candidate, outcome)) = result else {
+            continue;
+        };
+        let outcome = match outcome {
+            Ok(answer) => Outcome::Answered(Box::new(answer)),
+            Err(failure) if failure.private => {
+                refused += 1;
+                continue;
+            }
+            Err(failure) => Outcome::Failed(failure.message),
+        };
+        visited.push((
+            index,
+            Followed {
+                url: candidate.url.to_string(),
+                named_in: candidate.named_in,
+                outcome,
+            },
+        ));
+    }
+    visited.sort_by_key(|(index, _)| *index);
+    Apis {
+        followed: visited.into_iter().map(|(_, followed)| followed).collect(),
+        over_limit: named.over_limit,
+        refused,
+        elsewhere: named.elsewhere,
+    }
+}
+
+fn timed_out(timeout: Duration) -> Failure {
+    Failure {
+        message: format!(
+            "timed out after {}s (--timeout allows more)",
+            timeout.as_secs_f32()
+        ),
+        retryable: true,
+        private: false,
     }
 }
 
@@ -426,13 +550,15 @@ async fn fetch_script(
     Err(Skipped::Unread)
 }
 
-/// The target's name gave a public address when it was looked at and a
-/// private one when it was connected to.
+/// The host is on a private address. For a target, that means its name gave
+/// a public address when it was looked at and a private one when it was
+/// connected to.
 fn private_target() -> Failure {
     Failure {
         message: "the name resolves to a private address (--allow-private scans it regardless)"
             .to_string(),
         retryable: false,
+        private: true,
     }
 }
 
@@ -443,6 +569,7 @@ fn private_redirect(to: &Url) -> Failure {
              (--allow-private follows it)"
         ),
         retryable: false,
+        private: false,
     }
 }
 
@@ -454,6 +581,7 @@ fn failure(error: &reqwest::Error) -> Failure {
         return Failure {
             message: format!("{cause} (--insecure scans the site regardless)"),
             retryable: false,
+            private: false,
         };
     }
     let message = if error.is_connect() {
@@ -464,6 +592,7 @@ fn failure(error: &reqwest::Error) -> Failure {
     Failure {
         message,
         retryable: error.is_connect() || error.is_timeout() || error.is_request(),
+        private: false,
     }
 }
 
@@ -486,7 +615,7 @@ fn unix_now() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
     use rustls::ServerConfig;
@@ -505,6 +634,7 @@ mod tests {
             insecure: false,
             scripts: true,
             allow_private: false,
+            follow_apis: None,
         }
     }
 
@@ -1207,6 +1337,7 @@ mod tests {
             client: fetcher(Duration::from_secs(5), false).public_only.unwrap(),
             guarded: true,
             deadline: Instant::now() + Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
         };
         let budget = AtomicUsize::new(MAX_SCRIPTS_TOTAL);
 
@@ -1255,6 +1386,381 @@ mod tests {
             ..options(Duration::from_secs(5))
         });
         assert!(fetcher.public_only.is_none());
+    }
+
+    /// A fetcher that follows up to `limit` of the API hosts a site names.
+    fn following(limit: usize) -> Fetcher {
+        fetcher_with(Options {
+            follow_apis: Some(limit),
+            ..options(Duration::from_secs(5))
+        })
+    }
+
+    /// A server that answers every request with `answer`, and the paths it
+    /// was asked for.
+    async fn recording(answer: String) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let port = serve(move |request| {
+            seen.lock().unwrap().push(path(request).to_string());
+            answer.clone()
+        })
+        .await;
+        (port, asked)
+    }
+
+    /// A site whose page loads one script, `app.js`, whose code is `code`.
+    async fn site_running(code: String) -> u16 {
+        serve(move |request| match path(request) {
+            "/" => page_loading(&["app.js".to_string()]),
+            "/app.js" => response("200 OK", &[], &code),
+            _ => response("404 Not Found", &[], "no"),
+        })
+        .await
+    }
+
+    /// What a followed host sent.
+    fn answer(followed: &Followed) -> &Snapshot {
+        match &followed.outcome {
+            Outcome::Answered(answer) => answer,
+            Outcome::Failed(error) => panic!("{} was not reached: {error}", followed.url),
+        }
+    }
+
+    #[tokio::test]
+    async fn api_hosts_are_not_followed_unless_asked() {
+        let (api, asked) = recording(response("200 OK", &[], "{}")).await;
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/v1/users")"#)).await;
+
+        let visit = fetch(port, "/").await.unwrap();
+
+        assert_eq!(visit.apis, None);
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_api_host_named_in_a_script_is_followed() {
+        let (api, asked) = recording(response(
+            "404 Not Found",
+            &[("X-Powered-By", "Express")],
+            r#"<script src="/more.js"></script><pre>Cannot GET /</pre>"#,
+        ))
+        .await;
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/v1/users")"#)).await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        // The site itself is scanned as it is without following.
+        assert_eq!(visit.page().url, format!("http://127.0.0.1:{port}/"));
+        assert_eq!(visit.scripts.len(), 1);
+
+        let apis = visit.apis.unwrap();
+        assert_eq!(apis.followed.len(), 1);
+        let followed = &apis.followed[0];
+        assert_eq!(followed.url, format!("http://127.0.0.1:{api}/"));
+        assert_eq!(followed.named_in, "app.js");
+        // Having nothing at its front page, the host still says what it is.
+        let answer = answer(followed);
+        assert_eq!(answer.page().status, 404);
+        assert!(
+            answer
+                .page()
+                .headers
+                .contains(&("x-powered-by".into(), "Express".into()))
+        );
+        assert!(answer.body.ends_with("<pre>Cannot GET /</pre>"));
+        // Only its front page is asked for, and nothing that page leads to.
+        assert_eq!(*asked.lock().unwrap(), ["/"]);
+        assert!(answer.scripts.is_empty());
+        assert_eq!(answer.script_count, None);
+        assert_eq!(answer.apis, None);
+        assert_eq!((apis.over_limit, apis.refused), (0, 0));
+        assert!(apis.elsewhere.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_api_host_is_followed_without_reading_scripts_too() {
+        let (api, asked) = recording(response("200 OK", &[], "{}")).await;
+        let port = serve(move |request| match path(request) {
+            "/" => response(
+                "200 OK",
+                &[],
+                &format!(r#"<script>window.api = "http://127.0.0.1:{api}";</script>"#),
+            ),
+            _ => response("404 Not Found", &[], "no"),
+        })
+        .await;
+
+        let visit = fetcher_with(Options {
+            scripts: false,
+            follow_apis: Some(3),
+            ..options(Duration::from_secs(5))
+        })
+        .fetch(&target(port, "/"))
+        .await
+        .unwrap();
+
+        let apis = visit.apis.unwrap();
+        assert_eq!(apis.followed.len(), 1);
+        assert_eq!(apis.followed[0].named_in, "the page");
+        assert_eq!(*asked.lock().unwrap(), ["/"]);
+    }
+
+    #[tokio::test]
+    async fn a_site_that_names_no_api_host_has_none_followed() {
+        let port = site_running("render()".to_string()).await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        // Asked for, and nothing found: not the same as not asked for.
+        assert_eq!(visit.apis, Some(Apis::default()));
+    }
+
+    #[tokio::test]
+    async fn an_api_host_that_redirects_is_followed_to_its_answer() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let api = serve(move |request| {
+            seen.lock().unwrap().push(path(request).to_string());
+            match path(request) {
+                "/" => response("302 Found", &[("Location", "/docs")], ""),
+                _ => response("200 OK", &[("Server", "widget")], "the docs"),
+            }
+        })
+        .await;
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/api/items")"#)).await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        let apis = visit.apis.unwrap();
+        let answer = answer(&apis.followed[0]);
+        assert_eq!(answer.hops.len(), 2);
+        assert_eq!(answer.page().url, format!("http://127.0.0.1:{api}/docs"));
+        assert_eq!(answer.body, "the docs");
+        assert_eq!(*asked.lock().unwrap(), ["/", "/docs"]);
+    }
+
+    #[tokio::test]
+    async fn an_api_host_that_cannot_be_reached_does_not_fail_the_scan() {
+        // Bound and released, so that nothing is listening on the port.
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = closed.local_addr().unwrap().port();
+        drop(closed);
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/api/items")"#)).await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        assert_eq!(visit.page().status, 200);
+        assert_eq!(visit.scripts.len(), 1);
+        let apis = visit.apis.unwrap();
+        assert_eq!(apis.followed.len(), 1);
+        assert_eq!(apis.followed[0].url, format!("http://127.0.0.1:{api}/"));
+        let Outcome::Failed(error) = &apis.followed[0].outcome else {
+            panic!("a closed port answered");
+        };
+        assert!(!error.is_empty());
+        assert_eq!(apis.refused, 0);
+    }
+
+    #[tokio::test]
+    async fn an_api_host_that_never_answers_is_given_up_on_in_time() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/api/items")"#)).await;
+
+        let started = Instant::now();
+        let visit = fetcher_with(Options {
+            follow_apis: Some(3),
+            ..options(Duration::from_millis(500))
+        })
+        .fetch(&target(port, "/"))
+        .await
+        .unwrap();
+
+        // The time allowed is for the target and all it leads to.
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(visit.scripts.len(), 1);
+        let apis = visit.apis.unwrap();
+        assert_eq!(
+            apis.followed[0].outcome,
+            Outcome::Failed("timed out after 0.5s (--timeout allows more)".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn only_so_many_api_hosts_are_followed() {
+        let (first, asked_first) = recording(response("200 OK", &[], "1")).await;
+        let (second, asked_second) = recording(response("200 OK", &[], "2")).await;
+        let (third, asked_third) = recording(response("200 OK", &[], "3")).await;
+        let port = site_running(format!(
+            r#"const a = "http://127.0.0.1:{first}/api", b = "http://127.0.0.1:{second}/api",
+                     c = "http://127.0.0.1:{third}/api";"#
+        ))
+        .await;
+
+        let visit = following(2).fetch(&target(port, "/")).await.unwrap();
+
+        let apis = visit.apis.unwrap();
+        // In the order they are named, however soon each answered.
+        let bodies: Vec<&str> = apis
+            .followed
+            .iter()
+            .map(|followed| answer(followed).body.as_str())
+            .collect();
+        assert_eq!(bodies, ["1", "2"]);
+        assert_eq!(apis.over_limit, 1);
+        assert_eq!(asked_first.lock().unwrap().len(), 1);
+        assert_eq!(asked_second.lock().unwrap().len(), 1);
+        assert!(asked_third.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_the_start_of_what_an_api_host_sends_is_read() {
+        let (api, _) = recording(response("200 OK", &[], &"x".repeat(MAX_API_BODY + 1000))).await;
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/api/items")"#)).await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        let apis = visit.apis.unwrap();
+        let answer = answer(&apis.followed[0]);
+        assert_eq!(answer.body.len(), MAX_API_BODY);
+        assert_eq!(
+            answer.incomplete.as_deref(),
+            Some("only the first 256 KiB of the page were examined")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_public_site_cannot_lead_the_scan_to_an_api_on_a_private_address() {
+        let (api, asked) = recording(response("200 OK", &[], "secret")).await;
+        // Named in the page: a script of this site would be refused itself,
+        // being on a private address too.
+        let port = serve(move |_| {
+            response(
+                "200 OK",
+                &[],
+                &format!(r#"<script>fetch("http://127.0.0.1:{api}/api/items")</script>"#),
+            )
+        })
+        .await;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let visit = following(3)
+            .visit(&target(port, "/"), true, deadline)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            visit.apis,
+            Some(Apis {
+                refused: 1,
+                ..Apis::default()
+            })
+        );
+        assert!(asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_api_host_whose_name_resolves_to_a_private_address_is_refused() {
+        // A local server cannot stand for a public site that names a host
+        // of its own, so the page is made up and only the following is run.
+        let (api, asked) = recording(response("200 OK", &[], "secret")).await;
+        let mut page = crate::testing::snapshot(&[], "");
+        page.hops[0].url = "http://localhost:1/".into();
+        page.body = format!(r#"<script>fetch("http://localhost:{api}/items")</script>"#);
+        let fetcher = fetcher(Duration::from_secs(5), false);
+        let visit = |client: Client, guarded| Visit {
+            client,
+            guarded,
+            deadline: Instant::now() + Duration::from_secs(5),
+            timeout: Duration::from_secs(5),
+        };
+
+        let guarded = visit(fetcher.public_only.clone().unwrap(), true);
+        let apis = follow_apis(&guarded, &page, 3).await;
+        assert_eq!(
+            apis,
+            Apis {
+                refused: 1,
+                ..Apis::default()
+            }
+        );
+        assert!(asked.lock().unwrap().is_empty());
+
+        // As it is when the target itself is on a private address.
+        let open = visit(fetcher.open.clone(), false);
+        let apis = follow_apis(&open, &page, 3).await;
+        assert_eq!(apis.followed.len(), 1);
+        assert_eq!(answer(&apis.followed[0]).body, "secret");
+    }
+
+    #[tokio::test]
+    async fn an_api_host_is_not_followed_to_another_host() {
+        // Where an API host sends its visitors is the site or its
+        // documentation, and neither is the API.
+        let (docs, asked_docs) = recording(response("200 OK", &[("Server", "docs")], "docs")).await;
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let api = serve(move |request| {
+            seen.lock().unwrap().push(path(request).to_string());
+            match path(request) {
+                "/" => response("302 Found", &[("Location", "/start")], ""),
+                _ => response(
+                    "301 Moved Permanently",
+                    &[
+                        ("Location", &format!("http://127.0.0.1:{docs}/api")),
+                        ("X-Powered-By", "Express"),
+                    ],
+                    "moved",
+                ),
+            }
+        })
+        .await;
+        let port = site_running(format!(r#"fetch("http://127.0.0.1:{api}/api/items")"#)).await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        let apis = visit.apis.unwrap();
+        let answer = answer(&apis.followed[0]);
+        // Within the host a redirect is followed; the one that leaves it is
+        // the answer.
+        assert_eq!(*asked.lock().unwrap(), ["/", "/start"]);
+        assert_eq!(answer.hops.len(), 2);
+        assert_eq!(answer.page().status, 301);
+        assert_eq!(answer.page().url, format!("http://127.0.0.1:{api}/start"));
+        assert!(
+            answer
+                .page()
+                .headers
+                .contains(&("location".into(), format!("http://127.0.0.1:{docs}/api")))
+        );
+        assert_eq!(answer.body, "moved");
+        assert!(asked_docs.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_target_itself_is_followed_to_whatever_host_it_leads() {
+        let (other, asked_other) = recording(response("200 OK", &[], "the site")).await;
+        let port = serve(move |_| {
+            response(
+                "302 Found",
+                &[("Location", &format!("http://127.0.0.1:{other}/home"))],
+                "",
+            )
+        })
+        .await;
+
+        let visit = following(3).fetch(&target(port, "/")).await.unwrap();
+
+        assert_eq!(visit.hops.len(), 2);
+        assert_eq!(visit.body, "the site");
+        assert_eq!(*asked_other.lock().unwrap(), ["/home"]);
     }
 
     #[test]
