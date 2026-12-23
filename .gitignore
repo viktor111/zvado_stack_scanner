@@ -1,1 +1,4 @@
 /target
+# Snapshots of real sites, taken to score the rules against accuracy/known.toml.
+# They hold what the sites sent, cookies included, and are not ours to pass on.
+/accuracy/snapshots/

@@ -1,0 +1,706 @@
+# What sites are known to run on, to score zss against:
+#
+#   zss --score accuracy/known.toml --deep --follow-apis --save-snapshots accuracy/snapshots
+#   zss --score accuracy/known.toml --replay accuracy/snapshots
+#
+# Each site lists technologies by the names the rules give them:
+#
+#   runs    what it runs on, and shows: a scan should find these
+#   unseen  what it runs on without anything it sends saying so
+#   not     what it does not run on: finding one of these is a mistake
+#
+# What is here is known some other way than by scanning: a project's own site
+# is built with the project, a company has written about its stack, or the
+# site says what serves it in so many words (a `generator` tag, a `Server`
+# header). What a scan finds and nobody can vouch for is left out, and shows
+# on the scorecard as unlisted.
+#
+# The lists under `not` are mostly what a scan could mistake the site for:
+# the frameworks a page does not use, the CMS a site is not built on.
+#
+# The scores are of a scan with --deep and --follow-apis: without them, what
+# a site shows only at its API or in its error page is not found.
+
+# ── Frameworks and libraries, on their own sites ───────────────────────────
+
+[[site]]
+target = "react.dev"
+runs = ["React", "Next.js", "Vercel"]
+not = ["Vue.js", "Angular", "AngularJS", "Svelte", "WordPress"]
+
+[[site]]
+target = "nextjs.org"
+runs = ["Next.js", "React", "Vercel"]
+not = ["Vue.js", "Angular", "AngularJS", "Svelte", "WordPress"]
+
+[[site]]
+target = "vercel.com"
+runs = ["Next.js", "React", "Vercel"]
+not = ["Vue.js", "Angular", "AngularJS", "WordPress"]
+
+[[site]]
+target = "tailwindcss.com"
+runs = ["Next.js", "React", "Vercel"]
+not = ["Vue.js", "Angular", "AngularJS"]
+
+[[site]]
+target = "angular.dev"
+runs = ["Angular"]
+not = ["React", "Vue.js", "AngularJS", "Svelte", "WordPress"]
+
+# The documentation of NestJS is an Angular application.
+[[site]]
+target = "docs.nestjs.com"
+runs = ["Angular", "Netlify"]
+not = ["React", "Vue.js", "AngularJS", "NestJS"]
+
+[[site]]
+target = "angularjs.org"
+runs = ["AngularJS", "jQuery"]
+not = ["Angular", "React", "Vue.js"]
+
+[[site]]
+target = "vuejs.org"
+runs = ["Vue.js", "VitePress", "Vite", "Netlify"]
+not = ["React", "Angular", "AngularJS", "Svelte"]
+
+[[site]]
+target = "vitepress.dev"
+runs = ["Vue.js", "VitePress", "Vite", "Netlify"]
+not = ["React", "Angular", "AngularJS", "Svelte"]
+
+[[site]]
+target = "vite.dev"
+runs = ["Vue.js", "VitePress", "Vite", "Netlify"]
+not = ["React", "Angular", "AngularJS", "Svelte", "webpack"]
+
+[[site]]
+target = "nuxt.com"
+runs = ["Vue.js", "Nuxt", "Vite"]
+not = ["React", "Next.js", "Angular", "AngularJS", "Svelte"]
+
+[[site]]
+target = "svelte.dev"
+runs = ["Svelte", "SvelteKit", "Vite", "Vercel"]
+not = ["React", "Vue.js", "Angular", "AngularJS"]
+
+# Built with Remix 3, which has left React behind. The rule for Remix knows
+# the Remix that was built on React.
+[[site]]
+target = "remix.run"
+runs = ["Fly.io"]
+unseen = ["Remix"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "htmx.org"
+runs = ["htmx"]
+not = ["React", "Vue.js", "Angular", "AngularJS", "Svelte"]
+
+# Alpine.js is built on Vue's reactivity package, which is not Vue.
+[[site]]
+target = "alpinejs.dev"
+runs = ["Alpine.js"]
+not = ["React", "Vue.js", "Angular", "AngularJS", "Svelte"]
+
+[[site]]
+target = "jquery.com"
+runs = ["jQuery", "WordPress", "PHP", "Cloudflare"]
+not = ["React", "Vue.js", "Angular", "Drupal", "Joomla"]
+
+# ── Site generators, on their own sites ────────────────────────────────────
+
+[[site]]
+target = "www.gatsbyjs.com"
+runs = ["Gatsby", "React", "webpack", "Netlify"]
+not = ["Vue.js", "Angular", "Next.js", "WordPress"]
+
+[[site]]
+target = "astro.build"
+runs = ["Astro"]
+not = ["WordPress", "Gatsby", "Hugo", "Jekyll"]
+
+[[site]]
+target = "docusaurus.io"
+runs = ["Docusaurus", "React", "Netlify"]
+not = ["Vue.js", "Angular", "Gatsby", "VitePress"]
+
+[[site]]
+target = "jestjs.io"
+runs = ["Docusaurus", "React", "Netlify"]
+not = ["Vue.js", "Angular", "Gatsby"]
+
+[[site]]
+target = "gohugo.io"
+runs = ["Hugo", "Netlify"]
+not = ["WordPress", "React", "Jekyll", "Gatsby"]
+
+[[site]]
+target = "jekyllrb.com"
+runs = ["Jekyll", "GitHub Pages", "Fastly"]
+not = ["WordPress", "Hugo", "React"]
+
+# GitHub Pages builds with Jekyll and is served through Fastly.
+[[site]]
+target = "pages.github.com"
+runs = ["Jekyll", "GitHub Pages", "Fastly", "jQuery"]
+not = ["WordPress", "React", "Vue.js", "Ruby on Rails"]
+
+[[site]]
+target = "www.11ty.dev"
+runs = ["Eleventy"]
+not = ["React", "Gatsby", "Hugo", "Jekyll"]
+
+[[site]]
+target = "www.mkdocs.org"
+runs = ["MkDocs", "GitHub Pages", "Fastly"]
+not = ["WordPress", "React", "Docusaurus"]
+
+[[site]]
+target = "squidfunk.github.io/mkdocs-material/"
+runs = ["MkDocs", "GitHub Pages", "Fastly"]
+not = ["WordPress", "React", "Docusaurus"]
+
+# FastAPI's documentation moved from MkDocs to Zensical, as its generator
+# tag says. Nothing of FastAPI serves it.
+[[site]]
+target = "fastapi.tiangolo.com"
+runs = ["Zensical"]
+not = ["WordPress", "React", "Docusaurus", "FastAPI"]
+
+# The TypeScript site is a Gatsby site.
+[[site]]
+target = "www.typescriptlang.org"
+runs = ["Gatsby", "React"]
+not = ["Vue.js", "Angular", "Next.js"]
+
+[[site]]
+target = "spring.io"
+runs = ["Gatsby", "React"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+# Its documentation moved from Hugo to Astro.
+[[site]]
+target = "getbootstrap.com"
+runs = ["Astro"]
+not = ["WordPress", "Jekyll"]
+
+[[site]]
+target = "www.netlify.com"
+runs = ["Netlify"]
+not = ["WordPress", "Vercel"]
+
+# ── Content management systems ─────────────────────────────────────────────
+
+[[site]]
+target = "wordpress.org"
+runs = ["WordPress", "PHP", "nginx"]
+not = ["Drupal", "Joomla", "Ruby on Rails", "Django", "Apache"]
+
+[[site]]
+target = "wordpress.com"
+runs = ["WordPress", "PHP", "nginx"]
+not = ["Drupal", "Joomla", "Ruby on Rails", "Ruby", "Django"]
+
+[[site]]
+target = "www.heroku.com"
+runs = ["WordPress", "PHP"]
+not = ["Drupal", "Joomla", "Ruby on Rails"]
+
+[[site]]
+target = "www.drupal.org"
+runs = ["Drupal", "PHP", "jQuery", "Fastly"]
+not = ["WordPress", "Joomla", "React"]
+
+[[site]]
+target = "www.joomla.org"
+runs = ["Joomla", "PHP"]
+not = ["WordPress", "Drupal"]
+
+# LiteSpeed's own site, which says in its generator tag that it is Joomla.
+[[site]]
+target = "www.litespeedtech.com"
+runs = ["LiteSpeed", "Joomla", "PHP"]
+not = ["WordPress", "Drupal", "nginx", "Apache"]
+
+# 404 Media publishes with Ghost.
+[[site]]
+target = "www.404media.co"
+runs = ["Ghost"]
+not = ["WordPress", "Drupal"]
+
+# Allbirds sells through Shopify, whose shops are behind Cloudflare.
+[[site]]
+target = "www.allbirds.com"
+runs = ["Shopify", "Cloudflare"]
+not = ["WordPress", "Wix", "Squarespace"]
+
+[[site]]
+target = "www.wix.com"
+runs = ["Wix", "React"]
+not = ["WordPress", "Squarespace", "Shopify"]
+
+[[site]]
+target = "www.squarespace.com"
+runs = ["Squarespace"]
+not = ["WordPress", "Wix", "Shopify"]
+
+[[site]]
+target = "webflow.com"
+runs = ["Webflow", "jQuery"]
+not = ["WordPress", "Wix", "Squarespace"]
+
+# Discord's front page is made with Webflow. The application is not.
+[[site]]
+target = "discord.com"
+runs = ["Webflow", "jQuery", "Cloudflare"]
+not = ["WordPress", "Wix", "Squarespace"]
+
+# Built with Remix 3, as remix.run is.
+[[site]]
+target = "www.shopify.com"
+runs = ["Cloudflare"]
+unseen = ["Remix"]
+not = ["WordPress", "Vue.js", "Angular"]
+
+# ── Backends that are public knowledge ─────────────────────────────────────
+
+# A Rails application, with React on the pages.
+[[site]]
+target = "github.com"
+runs = ["React"]
+unseen = ["Ruby on Rails", "Ruby"]
+not = ["Vue.js", "Angular", "AngularJS", "WordPress", "PHP"]
+
+[[site]]
+target = "rubygems.org"
+runs = ["Ruby on Rails", "Ruby", "Fastly"]
+not = ["PHP", "WordPress", "Django", "React"]
+
+# Mastodon is Rails with a React interface.
+[[site]]
+target = "mastodon.social"
+runs = ["React", "Ruby on Rails", "Ruby"]
+not = ["Vue.js", "Angular", "PHP", "WordPress"]
+
+# Forem, a Rails application, on Heroku behind Fastly.
+[[site]]
+target = "dev.to"
+runs = ["Ruby on Rails", "Ruby", "Heroku", "Fastly"]
+not = ["PHP", "WordPress", "Django"]
+
+# Discourse is Rails.
+[[site]]
+target = "meta.discourse.org"
+unseen = ["Ruby on Rails", "Ruby"]
+not = ["PHP", "WordPress", "React", "Vue.js"]
+
+[[site]]
+target = "www.themoviedb.org"
+runs = ["Ruby on Rails", "Ruby"]
+not = ["PHP", "WordPress", "Django"]
+
+# The API is a Rails application.
+[[site]]
+target = "planetscale.com"
+runs = ["Ruby on Rails", "Ruby", "React"]
+not = ["PHP", "WordPress", "Vue.js", "Angular"]
+
+# The interface is React. The API it talks to is Rails.
+[[site]]
+target = "app.netlify.com"
+runs = ["React", "Netlify"]
+unseen = ["Ruby on Rails"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+# gitlab.com sends visitors to its marketing site, which is made with Nuxt.
+[[site]]
+target = "gitlab.com"
+runs = ["Vue.js", "Nuxt", "Cloudflare"]
+not = ["Angular", "WordPress", "PHP"]
+
+[[site]]
+target = "www.djangoproject.com"
+unseen = ["Django", "Python"]
+not = ["PHP", "WordPress", "Ruby on Rails", "Flask"]
+
+[[site]]
+target = "www.python.org"
+runs = ["Fastly"]
+unseen = ["Django", "Python"]
+not = ["PHP", "WordPress", "Ruby on Rails", "Flask", "React"]
+
+# Bedrock, the Django project behind mozilla.org. Its pages are written
+# without a framework, and load Sentry's error tracker, which knows the words
+# of React's error messages.
+[[site]]
+target = "www.mozilla.org"
+unseen = ["Django", "Python"]
+not = ["PHP", "WordPress", "Ruby on Rails", "Flask", "React", "Vue.js"]
+
+[[site]]
+target = "readthedocs.org"
+unseen = ["Django", "Python"]
+not = ["PHP", "WordPress", "Ruby on Rails", "Flask"]
+
+# The site is made with Gatsby. The application, billing included, is Django.
+[[site]]
+target = "posthog.com"
+runs = ["Gatsby", "React", "Django", "Python"]
+not = ["Vue.js", "Angular", "WordPress", "PHP"]
+
+# A Flask application run by Gunicorn, with Swagger UI on its page.
+[[site]]
+target = "httpbin.org"
+runs = ["Flask", "Python", "React", "jQuery"]
+not = ["Django", "PHP", "Express", "Vue.js"]
+
+# BinderHub is a Tornado application.
+[[site]]
+target = "mybinder.org"
+runs = ["Tornado", "Python"]
+not = ["Django", "Flask", "PHP", "Vue.js"]
+
+[[site]]
+target = "laravel.com"
+runs = ["Laravel", "PHP"]
+not = ["WordPress", "Symfony", "Ruby on Rails", "Django", "Vue.js"]
+
+[[site]]
+target = "forge.laravel.com"
+runs = ["Laravel", "PHP"]
+not = ["WordPress", "Symfony", "Ruby on Rails", "Django"]
+
+# A Laravel application with Vue on the pages.
+[[site]]
+target = "laracasts.com"
+runs = ["Vue.js"]
+unseen = ["Laravel", "PHP"]
+not = ["WordPress", "React", "Angular", "Ruby on Rails"]
+
+[[site]]
+target = "symfony.com"
+unseen = ["Symfony", "PHP"]
+not = ["WordPress", "Laravel", "Ruby on Rails", "Django"]
+
+[[site]]
+target = "www.php.net"
+unseen = ["PHP"]
+not = ["WordPress", "Laravel", "Symfony", "Ruby on Rails"]
+
+# Spring Initializr: a Spring Boot application with a React page.
+[[site]]
+target = "start.spring.io"
+runs = ["Spring Boot", "Java", "React"]
+not = ["PHP", "Express", "Django", "Vue.js", "Angular"]
+
+# Jira is a Java application that brings its own Tomcat. The Apache
+# foundation serves it through its own web server.
+[[site]]
+target = "issues.apache.org/jira/"
+runs = ["Java", "Apache", "jQuery"]
+unseen = ["Tomcat"]
+not = ["PHP", "WordPress", "nginx", "Vue.js"]
+
+# Jenkins is a Java application that brings its own Jetty.
+[[site]]
+target = "ci-builds.apache.org"
+runs = ["Java", "Apache"]
+unseen = ["Jetty"]
+not = ["PHP", "WordPress", "nginx", "Tomcat"]
+
+[[site]]
+target = "stackoverflow.com"
+runs = ["Cloudflare"]
+unseen = ["ASP.NET Core"]
+not = ["PHP", "WordPress", "Ruby on Rails", "Django"]
+
+# The site of .NET is an ASP.NET Core application on Azure. All it says of
+# that is the `X-Powered-By: ASP.NET` that IIS adds, which a scan reports as
+# ASP.NET: right as far as it goes, and so neither listed nor ruled out.
+[[site]]
+target = "dotnet.microsoft.com"
+runs = ["Azure"]
+unseen = ["ASP.NET Core"]
+not = ["PHP", "WordPress"]
+
+[[site]]
+target = "abp.io"
+runs = ["ASP.NET Core"]
+not = ["ASP.NET", "PHP", "WordPress"]
+
+# The documentation of MudBlazor is a Blazor application, which takes
+# ASP.NET Core to serve. As with dotnet.microsoft.com, IIS says "ASP.NET".
+[[site]]
+target = "mudblazor.com"
+runs = ["Blazor", "IIS", "Azure"]
+unseen = ["ASP.NET Core"]
+not = ["PHP", "React", "Vue.js", "Angular"]
+
+# The NuGet gallery is an ASP.NET MVC application on Azure.
+[[site]]
+target = "www.nuget.org"
+runs = ["Azure"]
+unseen = ["ASP.NET"]
+not = ["PHP", "WordPress", "React"]
+
+# nopCommerce is built on ASP.NET Core, and answers a scanner with
+# Cloudflare's challenge.
+[[site]]
+target = "www.nopcommerce.com"
+runs = ["Cloudflare"]
+unseen = ["ASP.NET Core"]
+not = ["PHP", "WordPress"]
+
+# The site and the documentation are served by a Go program on App Engine.
+[[site]]
+target = "go.dev"
+runs = ["Google Cloud"]
+unseen = ["Go"]
+not = ["PHP", "WordPress", "React", "Vue.js"]
+
+[[site]]
+target = "pkg.go.dev"
+runs = ["Google Cloud"]
+unseen = ["Go"]
+not = ["PHP", "WordPress", "React", "Vue.js"]
+
+# hex.pm is a Phoenix application.
+[[site]]
+target = "hex.pm"
+runs = ["Phoenix"]
+not = ["PHP", "WordPress", "Ruby on Rails", "React"]
+
+[[site]]
+target = "www.phoenixframework.org"
+runs = ["Phoenix", "Fly.io"]
+not = ["PHP", "WordPress", "Ruby on Rails", "React"]
+
+# The interface is React. What answers its API is Express.
+[[site]]
+target = "bsky.app"
+runs = ["React", "Express", "Node.js"]
+not = ["Vue.js", "Angular", "AngularJS", "WordPress", "PHP"]
+
+# Linear's backend is Node.js.
+[[site]]
+target = "linear.app"
+runs = ["React", "Node.js"]
+not = ["Vue.js", "Angular", "WordPress", "PHP"]
+
+# Forgejo, written in Go, with jQuery, Vue and htmx on its pages.
+[[site]]
+target = "codeberg.org"
+runs = ["jQuery", "Vue.js", "htmx"]
+unseen = ["Go"]
+not = ["React", "Angular", "PHP", "WordPress"]
+
+# ── Applications whose interface is public knowledge ───────────────────────
+
+[[site]]
+target = "hashnode.com"
+runs = ["Next.js", "React", "Vercel"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "cal.com"
+runs = ["Next.js", "React", "Vercel"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "supabase.com"
+runs = ["Next.js", "React", "Vercel"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "www.notion.so"
+runs = ["Next.js", "React"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "open.spotify.com"
+runs = ["React", "Envoy"]
+not = ["Vue.js", "Angular", "AngularJS", "WordPress"]
+
+[[site]]
+target = "trello.com"
+runs = ["React", "AWS", "CloudFront"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "hub.docker.com"
+runs = ["React"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "www.figma.com"
+runs = ["React"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "codesandbox.io"
+runs = ["React"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "railway.com"
+runs = ["React"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+[[site]]
+target = "dashboard.render.com"
+runs = ["React", "Render"]
+not = ["Vue.js", "Angular", "WordPress"]
+
+# The page that a scanner gets has none of the application's code in it.
+[[site]]
+target = "www.twitch.tv"
+unseen = ["React"]
+not = ["Vue.js", "Angular", "WordPress", "PHP"]
+
+# The interface is Svelte.
+[[site]]
+target = "huggingface.co"
+runs = ["Svelte"]
+not = ["Vue.js", "Angular", "WordPress", "PHP"]
+
+# Arc, behind nginx.
+[[site]]
+target = "news.ycombinator.com"
+runs = ["nginx"]
+not = ["React", "Vue.js", "Angular", "PHP", "WordPress", "jQuery"]
+
+# Scala, behind nginx and now Cloudflare. The interface is its own.
+[[site]]
+target = "lichess.org"
+unseen = ["nginx"]
+not = ["React", "Vue.js", "Angular", "PHP", "WordPress"]
+
+# ── Sites that answer a scanner with a challenge ───────────────────────────
+#
+# What they run on is public knowledge, and none of it is in what they send.
+
+[[site]]
+target = "medium.com"
+runs = ["Cloudflare"]
+unseen = ["React", "Node.js"]
+not = ["WordPress", "PHP"]
+
+[[site]]
+target = "www.npmjs.com"
+runs = ["Cloudflare"]
+unseen = ["React", "Node.js"]
+not = ["WordPress", "PHP"]
+
+[[site]]
+target = "www.kickstarter.com"
+runs = ["Cloudflare"]
+unseen = ["Ruby on Rails", "React"]
+not = ["WordPress", "PHP"]
+
+[[site]]
+target = "www.producthunt.com"
+runs = ["Cloudflare"]
+unseen = ["Ruby on Rails", "React"]
+not = ["WordPress", "PHP"]
+
+[[site]]
+target = "codepen.io"
+runs = ["Cloudflare"]
+unseen = ["Ruby on Rails", "React"]
+not = ["WordPress", "PHP"]
+
+[[site]]
+target = "www.patreon.com"
+runs = ["Cloudflare"]
+unseen = ["React"]
+not = ["WordPress", "PHP"]
+
+[[site]]
+target = "www.canva.com"
+runs = ["Cloudflare"]
+unseen = ["React"]
+not = ["WordPress", "PHP"]
+
+[[site]]
+target = "www.coinbase.com"
+runs = ["Cloudflare"]
+unseen = ["React"]
+not = ["WordPress", "PHP"]
+
+# ── Web servers, on their own sites ────────────────────────────────────────
+
+[[site]]
+target = "nginx.org"
+runs = ["nginx"]
+not = ["Apache", "OpenResty", "Caddy", "PHP", "WordPress"]
+
+[[site]]
+target = "openresty.org"
+runs = ["OpenResty", "nginx"]
+not = ["Apache", "Caddy", "WordPress"]
+
+[[site]]
+target = "httpd.apache.org"
+runs = ["Apache"]
+not = ["nginx", "Caddy", "Tomcat", "WordPress"]
+
+# Its search box is Pagefind's, which is compiled Svelte: a scan that
+# reports Svelte here has found what is there.
+[[site]]
+target = "www.apache.org"
+runs = ["Apache"]
+not = ["nginx", "Caddy", "Tomcat", "WordPress", "React"]
+
+[[site]]
+target = "caddyserver.com"
+runs = ["Caddy"]
+not = ["nginx", "Apache", "WordPress"]
+
+[[site]]
+target = "varnish-cache.org"
+runs = ["Varnish"]
+not = ["WordPress"]
+
+# ── Hosts and networks, on their own sites ─────────────────────────────────
+
+[[site]]
+target = "aws.amazon.com"
+runs = ["AWS", "CloudFront"]
+not = ["Cloudflare", "Azure", "Google Cloud", "WordPress"]
+
+[[site]]
+target = "azure.microsoft.com"
+runs = ["Azure"]
+not = ["AWS", "Google Cloud", "Cloudflare", "WordPress"]
+
+[[site]]
+target = "cloud.google.com"
+unseen = ["Google Cloud"]
+not = ["AWS", "Azure", "Cloudflare", "WordPress"]
+
+[[site]]
+target = "www.cloudflare.com"
+runs = ["Cloudflare"]
+not = ["Fastly", "Akamai", "CloudFront", "WordPress"]
+
+[[site]]
+target = "www.fastly.com"
+runs = ["Fastly"]
+not = ["Cloudflare", "Akamai", "CloudFront", "WordPress"]
+
+[[site]]
+target = "www.akamai.com"
+runs = ["Akamai"]
+not = ["Cloudflare", "Fastly", "CloudFront"]
+
+# Its site is a Phoenix application, on its own platform.
+[[site]]
+target = "fly.io"
+runs = ["Fly.io", "Phoenix"]
+not = ["Vercel", "Netlify", "Heroku", "WordPress"]
+
+[[site]]
+target = "render.com"
+runs = ["Render"]
+not = ["Vercel", "Netlify", "Heroku", "WordPress"]

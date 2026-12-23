@@ -59,6 +59,7 @@ zss staging.internal --insecure            # certificate cannot be verified
 zss example.com --rules my-rules.toml      # with rules of your own
 zss -f sites.txt --save-snapshots kept     # keep what the sites sent
 zss --replay kept                          # judge it again, without the network
+zss --replay kept --score known.toml       # how good were the guesses?
 ```
 
 A targets file has one target per line. Blank lines are ignored and `#` starts
@@ -84,6 +85,7 @@ a comment.
 | `--rules <PATH>` | | Read more rules from a TOML file (see [Rules](#rules)); may be given more than once |
 | `--save-snapshots <DIR>` | | Keep what each site sent in a file in this directory (see [Snapshots](#snapshots)) |
 | `--replay <PATH>...` | | Judge saved snapshots again in place of scanning: snapshot files, or directories of them |
+| `--score <PATH>` | | Set the results against a file of what sites are known to run on, and print a scorecard in place of the reports (see [Accuracy](#accuracy)) |
 | `-o, --output <FORMAT>` | `card` | `card`, `table` or `json` |
 
 ## What is looked at
@@ -416,8 +418,8 @@ zss --replay kept --rules my-rules.toml    # how would these rules have done?
 That makes it quick to work on a rule: save the sites it is about once, then
 replay them after each change. Replaying the 46 snapshots of a run takes well
 under a second. A directory of snapshots of sites whose stack you know also
-shows what a change to the rules breaks: compare `zss --replay kept -o json`
-before and after.
+shows what a change to the rules breaks: [`--score`](#accuracy) sets a replay
+against what you know.
 
 - A snapshot is written for each target that was scanned, to
   `<target>.json` in the directory, which is made if it is not there. Bytes
@@ -445,6 +447,132 @@ before and after.
   same: the certificate's `days_left`, for one, is as it was on the day of the
   scan.
 
+## Accuracy
+
+A scan gives an informed guess, and how good the guesses are shows only on
+sites whose stack is known some other way. `--score` takes a file that says
+what sites run on, sets the results against it, and prints a scorecard in
+place of the reports:
+
+```toml
+# known.toml
+[[site]]
+target = "httpbin.org"
+runs = ["Flask", "Python"]
+not = ["Django"]
+
+[[site]]
+target = "nginx.org"
+runs = ["nginx"]
+unseen = ["PHP"]
+```
+
+```
+$ zss --score known.toml --deep
+TECHNOLOGY  KNOWN  FOUND  MISSED  UNSEEN  WRONG  UNLISTED
+React           0      0       -       -      -         1
+jQuery          0      0       -       -      -         1
+PHP             1      0       -       1      -         -
+Flask           1      1       -       -      -         -
+Python          1      1       -       -      -         -
+nginx           1      1       -       -      -         -
+
+2 of 2 sites in known.toml scored
+3 of 4 known technologies found (75%)
+0 that should show were missed, and 1 was out of sight as marked
+0 of 1 known not to be there were found
+2 were found that the file says nothing about (--explain lists them)
+```
+
+Each `[[site]]` has a `target`, written as on the command line, and up to
+three lists of technologies, by the names the [rules](#rules) give them:
+
+| List | What it says of the site | When a scan finds it | When a scan does not |
+|---|---|---|---|
+| `runs` | It runs on this, and shows it | found | **missed** |
+| `unseen` | It runs on this, and nothing it sends says so | now seen | unseen |
+| `not` | It does not run on this | **wrong** | nothing to report |
+
+What a scan finds that is in none of the lists is *unlisted*: the file says
+nothing of it, so it counts neither way.
+
+- `unseen` is for what you know is there and a scan cannot be expected to
+  find: a backend behind a CDN, a framework that leaves no mark. It counts as
+  not found in the percentage, which is of everything known. It is kept apart
+  from `missed` so that the scorecard shows what has changed and not what was
+  never there to see. When a scan does find one, the scorecard says so, and
+  the entry belongs under `runs` from then on.
+- `not` is where a mistake shows. Good entries are what the site could be
+  taken for: the other frameworks, on a page built with one of them; the
+  other CMSs, on a site built with one.
+- Every name has to be one the rules describe, spelt as they spell it. The
+  file is checked before anything is scanned, and one that does not hold up
+  is a usage error that says where:
+  `known.toml: site "nginx.org": "Nginx" is not a technology the rules describe (they have "nginx")`.
+- A technology is found when the report has it, at the site or at a host
+  followed from it, and at `--min-confidence` or above.
+- A result is scored against the site with the same target. Results of sites
+  the file does not name are counted and left alone, and so are sites of the
+  file that were not asked for.
+- Without targets, the sites of the file are what is scanned. With
+  `--replay`, saved snapshots are scored, and nothing is requested.
+
+After the tallies come the findings that call for a look, one to a row:
+
+```
+RESULT  TARGET                TECHNOLOGY     CONFIDENCE
+missed  www.mkdocs.org        MkDocs
+wrong   ci-builds.apache.org  WordPress      90%
+wrong   wordpress.com         Ruby on Rails  90%
+```
+
+`--explain` adds the evidence behind each, and lists what is unseen and
+unlisted as well. `-o json` gives the whole scorecard, with every finding at
+every site.
+
+`zss` exits with 1 when something was missed or wrong, so a scorecard can
+guard a change to the rules:
+
+```
+zss --score known.toml --deep --follow-apis --save-snapshots kept   # once
+zss --score known.toml --replay kept                                # after each change
+```
+
+Take the snapshots with the options you mean to score. What a site shows only
+at its API or in its error page is in a snapshot only if `--follow-apis` or
+`--deep` put it there.
+
+### The sites zss is scored on
+
+[`accuracy/known.toml`](accuracy/known.toml) is such a file for `zss` itself:
+118 sites whose stack is public knowledge. Most are the sites of frameworks,
+generators and servers, which are built with what they are about; the rest
+are applications whose makers have said what they run on. The rows above are
+from its first run, and the rules are better for it: a page that showed a
+picture kept by WordPress was taken for WordPress, "the page you were looking
+for doesn't exist" for a Rails application, and an error tracker that knows
+the words of React's messages for React.
+
+With `--deep` and `--follow-apis`, 220 of the 266 technologies those sites are
+known to run on are found (82%), and none of the 427 they are known not to
+run on. The 46 that are not found are marked `unseen`, and say more about
+what can be seen from outside than the percentage does: GitHub's Rails,
+Stack Overflow's ASP.NET Core and python.org's Django leave no mark on what
+they send.
+
+The figures are for these sites. They are well known and well kept, and the
+file was written by reading what a scan found as much as by knowing
+beforehand, so sites at large will do worse.
+
+The snapshots the figures come from are not part of the project: they hold
+what the sites sent, which is theirs. `accuracy/snapshots/` is where to keep
+your own, and git ignores it:
+
+```
+zss --score accuracy/known.toml --deep --follow-apis --timeout 20 --save-snapshots accuracy/snapshots
+zss --score accuracy/known.toml --replay accuracy/snapshots
+```
+
 ## Exit codes
 
 | Code | Meaning |
@@ -460,6 +588,11 @@ page, which may come from a firewall or CDN in front of the site.
 An API host that could not be reached does not change the exit code: the
 target was scanned, and the card says what became of the host. The same goes
 for a missing page that got no answer.
+
+With `--score`, `zss` also exits with 1 when a technology that should show
+was missed, or one was found where it is known not to be. A file that does
+not hold up, or one that names none of the sites in the results, is a usage
+error.
 
 An unusable target on the command line is a usage error. An unusable line in a
 targets file becomes an `error` result, and the rest of the file is still
@@ -492,10 +625,13 @@ exits with 2.
   address, the path it was asked under (`under`), where that path is named,
   and the status or the error that came back; without it, `probes` is `null`.
 
-Cards and tables replace control characters and text-direction marks in
-anything the server sent with `�`, so a site cannot write escape sequences to
-your terminal or forge extra rows. JSON keeps the original text, escaped as
-JSON requires.
+With `--score`, a [scorecard](#accuracy) is printed in place of the reports:
+as text for `card` and `table`, and as one JSON object for `json`.
+
+Cards, tables and scorecards replace control characters and text-direction
+marks in anything the server sent with `�`, so a site cannot write escape
+sequences to your terminal or forge extra rows. JSON keeps the original text,
+escaped as JSON requires.
 
 ## Limitations
 
@@ -558,6 +694,11 @@ The built-in rules are the files in [`rules/`](rules). They are compiled into
 the binary, so a change to them takes a rebuild, and `cargo test` checks that
 they still hold up. To try a change first, pass the edited file with `--rules`
 and replay some snapshots.
+
+`cargo test` also checks that [`accuracy/known.toml`](accuracy/known.toml)
+names only technologies the rules describe. Whether the rules still find
+them takes snapshots of the sites, which are yours to take: see
+[The sites zss is scored on](#the-sites-zss-is-scored-on).
 
 ## License
 

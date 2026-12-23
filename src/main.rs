@@ -10,6 +10,7 @@ mod page;
 mod probe;
 mod rules;
 mod scan;
+mod score;
 mod snapshot;
 mod store;
 mod target;
@@ -32,6 +33,7 @@ use crate::fetch::Fetcher;
 use crate::output::Style;
 use crate::rules::Rules;
 use crate::scan::{Report, Scanner};
+use crate::score::{Known, Scorecard};
 use crate::store::Store;
 use crate::target::Target;
 
@@ -52,7 +54,8 @@ const MAX_QUOTED_TARGET: usize = 80;
 /// guess, and a site can hide or fake what it runs on.
 ///
 /// Exits with 0 when every target was scanned, 1 when any could not be, and
-/// 2 on a usage error.
+/// 2 on a usage error. With --score, also with 1 when the results fall short
+/// of what the file says.
 #[derive(Parser)]
 #[command(name = "zss", version)]
 struct Cli {
@@ -131,6 +134,12 @@ struct Cli {
     #[arg(long, value_name = "PATH", num_args = 1.., conflicts_with_all = ["targets", "file", "save_snapshots"])]
     replay: Vec<PathBuf>,
 
+    /// Score the results against a file of what sites are known to run on,
+    /// and print the scorecard in place of the reports. Without targets,
+    /// the sites that the file names are scanned
+    #[arg(long, value_name = "PATH")]
+    score: Option<PathBuf>,
+
     /// Output format
     #[arg(short, long, value_enum, default_value_t = Format::Card)]
     output: Format,
@@ -174,13 +183,18 @@ fn main() -> ExitCode {
 }
 
 /// Scans everything `cli` asks for and prints the result. Returns whether
-/// every target was scanned.
+/// every target was scanned and, when the results were scored, whether they
+/// are what the sites are known to run on.
 async fn run(cli: Cli) -> Result<bool> {
     let rules = load_rules(&cli.rules)?;
+    let known = match &cli.score {
+        Some(file) => Some(load_known(file, &rules)?),
+        None => None,
+    };
     let mut unsaved = 0;
     let reports = if cli.replay.is_empty() {
-        let scanner = scanner(&cli, rules)?;
-        let reports = scan(&cli, scanner.clone()).await?;
+        let scanner = scanner(&cli, rules.clone())?;
+        let reports = scan(&cli, known.as_ref(), scanner.clone()).await?;
         unsaved = scanner.unsaved();
         reports
     } else {
@@ -192,14 +206,26 @@ async fn run(cli: Cli) -> Result<bool> {
         explain: cli.explain,
         replayed: !cli.replay.is_empty(),
     };
-    let rendered = match cli.output {
-        Format::Card => {
+    let mut holds = true;
+    let rendered = match (&known, cli.output) {
+        (Some(known), format) => {
+            let card = Scorecard::of(known, &reports, &rules);
+            if card.scored == 0 && card.unscored.is_empty() {
+                bail!("none of the results is of a site that {} names", known.file);
+            }
+            holds = card.holds();
+            match format {
+                Format::Json => output::scorecard_json(&card),
+                Format::Card | Format::Table => output::scorecard(&card, style),
+            }
+        }
+        (None, Format::Card) => {
             let width = terminal_size::terminal_size()
                 .map_or(DEFAULT_WIDTH, |(width, _)| usize::from(width.0));
             output::cards(&reports, width, style)
         }
-        Format::Table => output::table(&reports, style),
-        Format::Json => output::json(&reports),
+        (None, Format::Table) => output::table(&reports, style),
+        (None, Format::Json) => output::json(&reports),
     };
     let mut stdout = io::stdout().lock();
     match stdout
@@ -218,7 +244,16 @@ async fn run(cli: Cli) -> Result<bool> {
         1 => bail!("1 snapshot could not be saved"),
         count => bail!("{count} snapshots could not be saved"),
     }
-    Ok(reports.iter().all(|report| report.error.is_none()))
+    Ok(holds && reports.iter().all(|report| report.error.is_none()))
+}
+
+/// What `file` says sites are known to run on, in the names `rules` give.
+fn load_known(file: &Path, rules: &Rules) -> Result<Known> {
+    let text =
+        std::fs::read_to_string(file).with_context(|| format!("cannot read {}", file.display()))?;
+    // Editors on Windows start UTF-8 files with a byte order mark.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    Known::parse(&file.display().to_string(), text, rules)
 }
 
 /// The rules to go by: the built-in ones, with those of `files` on top.
@@ -297,8 +332,8 @@ fn scanner(cli: &Cli, rules: Arc<Rules>) -> Result<Arc<Scanner>> {
 
 /// Scans the targets `cli` names, returning a report for each entry in the
 /// order given.
-async fn scan(cli: &Cli, scanner: Arc<Scanner>) -> Result<Vec<Report>> {
-    let entries = collect_entries(cli)?;
+async fn scan(cli: &Cli, known: Option<&Known>, scanner: Arc<Scanner>) -> Result<Vec<Report>> {
+    let entries = collect_entries(cli, known)?;
     let concurrency = usize::try_from(cli.concurrency)
         .unwrap_or(usize::MAX)
         .min(Semaphore::MAX_PERMITS);
@@ -322,7 +357,13 @@ async fn scan(cli: &Cli, scanner: Arc<Scanner>) -> Result<Vec<Report>> {
 /// What to scan, in the order asked for. An unusable target given on the
 /// command line is a usage error. One in a targets file becomes an error
 /// report instead, so that a single bad line cannot cancel a whole run.
-fn collect_entries(cli: &Cli) -> Result<Vec<Result<Target, Report>>> {
+///
+/// When nothing is asked for and the results are to be scored against
+/// `known`, its sites are what is scanned.
+fn collect_entries(cli: &Cli, known: Option<&Known>) -> Result<Vec<Result<Target, Report>>> {
+    if let (true, None, Some(known)) = (cli.targets.is_empty(), &cli.file, known) {
+        return Ok(known.targets().into_iter().map(Ok).collect());
+    }
     let mut entries = Vec::new();
     for input in &cli.targets {
         let target = Target::parse(input).map_err(|reason| {
@@ -480,17 +521,66 @@ mod tests {
     #[test]
     fn an_unusable_target_on_the_command_line_is_a_usage_error() {
         let cli = parse(&["site.test", "ftp://files.test"]).unwrap();
-        let error = collect_entries(&cli).err().unwrap().to_string();
+        let error = collect_entries(&cli, None).err().unwrap().to_string();
         assert!(
             error.starts_with("invalid target \"ftp://files.test\""),
             "{error}"
         );
 
-        let error = collect_entries(&parse(&[]).unwrap())
+        let error = collect_entries(&parse(&[]).unwrap(), None)
             .err()
             .unwrap()
             .to_string();
         assert!(error.starts_with("no targets given"), "{error}");
+    }
+
+    #[test]
+    fn results_are_scored_only_when_asked() {
+        assert_eq!(parse(&["site.test"]).unwrap().score, None);
+
+        let cli = parse(&["--score", "known.toml"]).unwrap();
+        assert_eq!(cli.score.as_deref(), Some(Path::new("known.toml")));
+        // What is scored may be a scan with any options, or a replay.
+        assert!(
+            parse(&[
+                "site.test",
+                "--score",
+                "known.toml",
+                "--deep",
+                "--follow-apis"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["--replay", "kept", "--score", "known.toml", "-o", "json"]).is_ok());
+        assert!(parse(&["--score"]).is_err());
+    }
+
+    #[test]
+    fn the_sites_to_score_are_scanned_when_nothing_else_is_asked_for() {
+        let known = Known::parse(
+            "known.toml",
+            "[[site]]\ntarget = \"https://site.test/\"\nruns = [\"React\"]\n\n\
+             [[site]]\ntarget = \"shop.test:8443/app\"\nnot = [\"WordPress\"]\n",
+            &Rules::built_in(),
+        )
+        .unwrap();
+        let scanned = |args: &[&str]| -> Vec<String> {
+            collect_entries(&parse(args).unwrap(), Some(&known))
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.unwrap().to_string())
+                .collect()
+        };
+
+        assert_eq!(
+            scanned(&["--score", "known.toml"]),
+            ["site.test", "shop.test:8443/app"]
+        );
+        // What is asked for is what is scanned, and only that.
+        assert_eq!(
+            scanned(&["other.test", "site.test", "--score", "known.toml"]),
+            ["other.test", "site.test"]
+        );
     }
 
     #[test]
@@ -503,7 +593,7 @@ mod tests {
         .unwrap();
         let cli = parse(&["first.test", "--file", path.to_str().unwrap()]).unwrap();
 
-        let entries = collect_entries(&cli);
+        let entries = collect_entries(&cli, None);
         std::fs::remove_file(&path).unwrap();
 
         let shown: Vec<String> = entries

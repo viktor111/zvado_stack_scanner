@@ -1,4 +1,4 @@
-//! Rendering of scan reports as cards, a table, or JSON.
+//! Rendering of scan reports as cards, a table, or JSON, and of a scorecard.
 //!
 //! Cards and tables are read in a terminal, and much of what they show was
 //! chosen by the server that was scanned. All text is therefore passed through
@@ -7,6 +7,7 @@
 
 use crate::detect::Detection;
 use crate::scan::{Probed, Report, ScriptsRead, status_line};
+use crate::score::{Scorecard, Verdict};
 use crate::text::{clean, pad, shorten_middle, truncate, width, wrap};
 
 const MIN_CARD_WIDTH: usize = 40;
@@ -521,56 +522,277 @@ pub fn table(reports: &[Report], style: Style) -> String {
     if detailed {
         headers.push("DETAIL");
     }
-    let rows: Vec<(Kind, Vec<&str>)> = lines
+    let headers: Vec<(&str, Align)> = headers
+        .into_iter()
+        .map(|header| (header, Align::Left))
+        .collect();
+    let rows: Vec<Vec<Span>> = lines
         .iter()
         .map(|line| {
-            let mut cells = vec![line.target.as_str()];
+            let mut cells = vec![plain(&line.target)];
             if followed {
-                cells.push(&line.via);
+                cells.push(plain(&line.via));
             }
             let shown = if detailed { 5 } else { 4 };
-            cells.extend(line.cells[..shown].iter().map(String::as_str));
-            (line.kind, cells)
+            for (column, cell) in line.cells[..shown].iter().enumerate() {
+                // The category says what kind of row it is, and the
+                // confidence how good the news is.
+                let paint = match (line.kind, column) {
+                    (Kind::Error, 0) => Paint::Tone(Tone::Bad),
+                    (Kind::Note, 0) => Paint::Tone(Tone::Fair),
+                    (Kind::Found(confidence), 3) => {
+                        Tone::of(confidence).map_or(Paint::Plain, Paint::Tone)
+                    }
+                    _ => Paint::Plain,
+                };
+                cells.push(span(cell, paint));
+            }
+            cells
         })
         .collect();
 
-    let mut widths: Vec<usize> = headers.iter().map(|header| width(header)).collect();
-    for (_, cells) in &rows {
-        for (column, cell) in widths.iter_mut().zip(cells) {
-            *column = (*column).max(width(cell));
+    let mut out = grid(&headers, &rows, style.color);
+    out.push('\n');
+    out.push_str(&summary(reports, style.replayed));
+    out
+}
+
+/// Which side of its column a cell keeps to.
+#[derive(Clone, Copy)]
+enum Align {
+    Left,
+    Right,
+}
+
+/// `rows` under `headers`, in columns as wide as the widest cell of each and
+/// two spaces apart.
+fn grid(headers: &[(&str, Align)], rows: &[Vec<Span>], color: bool) -> String {
+    let titles: Vec<Span> = headers.iter().map(|(header, _)| plain(header)).collect();
+    let mut widths: Vec<usize> = titles.iter().map(|(text, _)| width(text)).collect();
+    for row in rows {
+        for (column, (text, _)) in widths.iter_mut().zip(row) {
+            *column = (*column).max(width(text));
         }
     }
 
     let mut out = String::new();
-    let mut line = |cells: &[&str], kind: Option<Kind>| {
-        let mut text = String::new();
-        for (i, (cell, &column)) in cells.iter().zip(&widths).enumerate() {
+    for row in std::iter::once(&titles).chain(rows) {
+        let mut line = String::new();
+        for (i, ((text, paint), &column)) in row.iter().zip(&widths).enumerate() {
             if i > 0 {
-                text.push_str("  ");
+                line.push_str("  ");
             }
-            let paint = match (kind, headers[i]) {
-                (Some(Kind::Error), "CATEGORY") => Paint::Tone(Tone::Bad),
-                (Some(Kind::Note), "CATEGORY") => Paint::Tone(Tone::Fair),
-                (Some(Kind::Found(confidence)), "CONFIDENCE") => {
-                    Tone::of(confidence).map_or(Paint::Plain, Paint::Tone)
-                }
-                _ => Paint::Plain,
-            };
             // Padding stays outside the colour, so that what trails the last
             // cell of a line can be trimmed.
-            text.push_str(&paint.apply(cell, style.color));
-            text.push_str(&" ".repeat(column - width(cell)));
+            let padding = " ".repeat(column - width(text));
+            let painted = paint.apply(text, color);
+            match headers[i].1 {
+                Align::Left => {
+                    line.push_str(&painted);
+                    line.push_str(&padding);
+                }
+                Align::Right => {
+                    line.push_str(&padding);
+                    line.push_str(&painted);
+                }
+            }
         }
-        out.push_str(text.trim_end());
+        out.push_str(line.trim_end());
         out.push('\n');
-    };
-
-    line(&headers, None);
-    for (kind, cells) in &rows {
-        line(cells, Some(*kind));
     }
+    out
+}
+
+/// A scorecard as text: how each technology did, the findings that call for
+/// a look, and the sums. With `style.explain`, also what is as the file says
+/// it would be and what the file says nothing about, with the evidence.
+pub fn scorecard(card: &Scorecard, style: Style) -> String {
+    let mut out = String::new();
+
+    let count = |number: usize, paint: Paint| match number {
+        0 => dim("-"),
+        _ => span(&number.to_string(), paint),
+    };
+    let bad = Paint::Tone(Tone::Bad);
+    let tallies: Vec<Vec<Span>> = card
+        .technologies
+        .iter()
+        .map(|tally| {
+            vec![
+                plain(&tally.name),
+                plain(&tally.known.to_string()),
+                plain(&tally.found.to_string()),
+                count(tally.missed, bad),
+                count(tally.unseen, Paint::Plain),
+                count(tally.wrong, bad),
+                count(tally.unlisted, Paint::Plain),
+            ]
+        })
+        .collect();
+    if !tallies.is_empty() {
+        let headers = [
+            ("TECHNOLOGY", Align::Left),
+            ("KNOWN", Align::Right),
+            ("FOUND", Align::Right),
+            ("MISSED", Align::Right),
+            ("UNSEEN", Align::Right),
+            ("WRONG", Align::Right),
+            ("UNLISTED", Align::Right),
+        ];
+        out.push_str(&grid(&headers, &tallies, style.color));
+        out.push('\n');
+    }
+
+    // What calls for a look comes first; what is only worth knowing follows
+    // when it is asked for.
+    let shown: &[(Verdict, &str, Paint)] = if style.explain {
+        &[
+            (Verdict::Missed, "missed", bad),
+            (Verdict::Wrong, "wrong", bad),
+            (Verdict::NowSeen, "now seen", Paint::Tone(Tone::Good)),
+            (Verdict::Unseen, "unseen", Paint::Dim),
+            (Verdict::Unlisted, "unlisted", Paint::Dim),
+        ]
+    } else {
+        &[
+            (Verdict::Missed, "missed", bad),
+            (Verdict::Wrong, "wrong", bad),
+            (Verdict::NowSeen, "now seen", Paint::Tone(Tone::Good)),
+        ]
+    };
+    // A row: the result, the target, the host it was seen through, the
+    // technology, the confidence and the detail.
+    let mut lines: Vec<(Span, [String; 5])> = Vec::new();
+    for (verdict, word, paint) in shown {
+        for judged in card.findings.iter().filter(|j| j.verdict == *verdict) {
+            let detail = match style.explain {
+                true => judged.evidence.join("; "),
+                false => String::new(),
+            };
+            lines.push((
+                span(word, *paint),
+                [
+                    judged.target.clone(),
+                    judged.via.clone().unwrap_or_default(),
+                    judged.technology.clone(),
+                    judged
+                        .confidence
+                        .map_or_else(String::new, |confidence| format!("{confidence}%")),
+                    detail,
+                ],
+            ));
+        }
+    }
+    for unscored in &card.unscored {
+        lines.push((
+            span("error", bad),
+            [
+                unscored.target.clone(),
+                String::new(),
+                String::new(),
+                String::new(),
+                unscored.error.clone(),
+            ],
+        ));
+    }
+    if !lines.is_empty() {
+        let any = |column: usize| lines.iter().any(|(_, cells)| !cells[column].is_empty());
+        let columns: Vec<(usize, &str)> = [
+            (0, "TARGET"),
+            (1, "VIA"),
+            (2, "TECHNOLOGY"),
+            (3, "CONFIDENCE"),
+            (4, "DETAIL"),
+        ]
+        .into_iter()
+        .filter(|&(column, _)| column == 0 || column == 2 || any(column))
+        .collect();
+        let mut headers = vec![("RESULT", Align::Left)];
+        headers.extend(columns.iter().map(|&(_, header)| (header, Align::Left)));
+        let rows: Vec<Vec<Span>> = lines
+            .iter()
+            .map(|(result, cells)| {
+                let mut row = vec![result.clone()];
+                row.extend(columns.iter().map(|&(column, _)| plain(&cells[column])));
+                row
+            })
+            .collect();
+        out.push_str(&grid(&headers, &rows, style.color));
+        out.push('\n');
+    }
+
+    out.push_str(&sums(card, style.explain));
+    out
+}
+
+/// What a scorecard comes to, in sentences.
+fn sums(card: &Scorecard, explained: bool) -> String {
+    let totals = card.totals;
+    let was = |number: usize| if number == 1 { "was" } else { "were" };
+    let mut text = format!(
+        "{} of {} sites in {} scored",
+        card.scored,
+        card.sites,
+        clean(&card.file)
+    );
+    match card.unnamed {
+        0 => {}
+        1 => text.push_str("; 1 result is of a site it does not name"),
+        unnamed => text.push_str(&format!(
+            "; {unnamed} results are of sites it does not name"
+        )),
+    }
+    text.push('\n');
+    if card.scored == 0 {
+        return text;
+    }
+
+    match totals.known {
+        0 => text.push_str("nothing is known to be there to find\n"),
+        known => text.push_str(&format!(
+            "{} of {known} known technologies found ({}%)\n",
+            totals.found,
+            totals.found * 100 / known
+        )),
+    }
+    text.push_str(&format!(
+        "{} that should show {} missed, and {} {} out of sight as marked\n",
+        totals.missed,
+        was(totals.missed),
+        totals.unseen,
+        was(totals.unseen),
+    ));
+    text.push_str(&format!(
+        "{} of {} known not to be there {} found\n",
+        totals.wrong,
+        totals.ruled_out,
+        was(totals.wrong),
+    ));
+    if totals.now_seen > 0 {
+        text.push_str(&format!(
+            "{} marked unseen {} found: `runs` is the place for what shows\n",
+            totals.now_seen,
+            was(totals.now_seen),
+        ));
+    }
+    if totals.unlisted > 0 {
+        text.push_str(&format!(
+            "{} {} found that the file says nothing about",
+            totals.unlisted,
+            was(totals.unlisted),
+        ));
+        if !explained {
+            text.push_str(" (--explain lists them)");
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// A scorecard as JSON, with every finding in it.
+pub fn scorecard_json(card: &Scorecard) -> String {
+    let mut out = serde_json::to_string_pretty(card).expect("a scorecard serializes to JSON");
     out.push('\n');
-    out.push_str(&summary(reports, style.replayed));
     out
 }
 
@@ -643,7 +865,9 @@ fn fit(spans: &[Span], room: usize, color: bool) -> (String, usize) {
 mod tests {
     use super::*;
     use crate::rules::Category::{Backend, Cdn, Frontend, Server};
+    use crate::rules::Rules;
     use crate::scan::Api;
+    use crate::score::Known;
     use crate::testing::{api, detection, report_with};
 
     const PLAIN: Style = Style {
@@ -1637,6 +1861,231 @@ other.test                       CDN       Cloudflare             99%
         let out = cards(std::slice::from_ref(&report), 60, EXPLAINED);
 
         assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+    }
+
+    /// Two sites that are known of: one scanned, with something of every
+    /// kind to say about it, and one that could not be. A third result is of
+    /// a site nothing is known of.
+    fn a_scorecard() -> Scorecard {
+        let known = Known::parse(
+            "known.toml",
+            r#"
+            [[site]]
+            target = "site.test"
+            runs = ["React", "Express"]
+            unseen = ["Node.js", "nginx"]
+            not = ["Vue.js", "WordPress"]
+
+            [[site]]
+            target = "down.test"
+            runs = ["React"]
+            "#,
+            &Rules::built_in(),
+        )
+        .unwrap();
+        let mut site = report_with(
+            "site.test",
+            vec![
+                detection("React", Frontend, Some("18.2.0"), 96),
+                detection("Vue.js", Frontend, None, 95),
+                detection("Cloudflare", Cdn, None, 99),
+            ],
+        );
+        site.apis = Some(vec![api(
+            "https://api.site.test/",
+            "app.js",
+            vec![detection("Node.js", Backend, None, 60)],
+        )]);
+        let mut down = report_with("down.test", Vec::new());
+        down.error = Some("timed out after 10s".into());
+        let other = report_with("other.test", Vec::new());
+        Scorecard::of(&known, &[site, down, other], &Rules::built_in())
+    }
+
+    #[test]
+    fn a_scorecard_shows_how_each_technology_did_and_what_calls_for_a_look() {
+        let out = scorecard(&a_scorecard(), PLAIN);
+
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            [
+                "TECHNOLOGY  KNOWN  FOUND  MISSED  UNSEEN  WRONG  UNLISTED",
+                "React           1      1       -       -      -         -",
+                "Vue.js          0      0       -       -      1         -",
+                "Express         1      0       1       -      -         -",
+                "Node.js         1      1       -       -      -         -",
+                "nginx           1      0       -       1      -         -",
+                "Cloudflare      0      0       -       -      -         1",
+                "",
+                "RESULT    TARGET     VIA            TECHNOLOGY  CONFIDENCE  DETAIL",
+                "missed    site.test                 Express",
+                "wrong     site.test                 Vue.js      95%",
+                "now seen  site.test  api.site.test  Node.js     60%",
+                "error     down.test                                         timed out after 10s",
+                "",
+                "1 of 2 sites in known.toml scored; 1 result is of a site it does not name",
+                "2 of 4 known technologies found (50%)",
+                "1 that should show was missed, and 1 was out of sight as marked",
+                "1 of 2 known not to be there was found",
+                "1 marked unseen was found: `runs` is the place for what shows",
+                "1 was found that the file says nothing about (--explain lists them)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_explained_scorecard_lists_the_rest_with_the_evidence() {
+        let out = scorecard(&a_scorecard(), EXPLAINED);
+
+        let results: Vec<&str> = out
+            .lines()
+            .skip_while(|line| !line.starts_with("RESULT"))
+            .take_while(|line| !line.is_empty())
+            .collect();
+        assert_eq!(
+            results,
+            [
+                "RESULT    TARGET     VIA            TECHNOLOGY  CONFIDENCE  DETAIL",
+                "missed    site.test                 Express",
+                "wrong     site.test                 Vue.js      95%         header x-made-with: Vue.js",
+                "now seen  site.test  api.site.test  Node.js     60%         header x-made-with: Node.js",
+                "unseen    site.test                 nginx",
+                "unlisted  site.test                 Cloudflare  99%         header x-made-with: Cloudflare",
+                "error     down.test                                         timed out after 10s",
+            ]
+        );
+        assert!(
+            out.ends_with("1 was found that the file says nothing about\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_scorecard_with_nothing_to_look_at_is_the_tallies_and_the_sums() {
+        let known = Known::parse(
+            "known.toml",
+            "[[site]]\ntarget = \"site.test\"\nruns = [\"React\"]\nnot = [\"Vue.js\"]\n",
+            &Rules::built_in(),
+        )
+        .unwrap();
+        let report = report_with("site.test", vec![detection("React", Frontend, None, 96)]);
+        let card = Scorecard::of(&known, &[report], &Rules::built_in());
+
+        assert_eq!(
+            scorecard(&card, PLAIN),
+            "TECHNOLOGY  KNOWN  FOUND  MISSED  UNSEEN  WRONG  UNLISTED\n\
+             React           1      1       -       -      -         -\n\
+             \n\
+             1 of 1 sites in known.toml scored\n\
+             1 of 1 known technologies found (100%)\n\
+             0 that should show were missed, and 0 were out of sight as marked\n\
+             0 of 1 known not to be there were found\n"
+        );
+    }
+
+    #[test]
+    fn a_scorecard_of_no_scan_says_only_that() {
+        let known = Known::parse(
+            "known.toml",
+            "[[site]]\ntarget = \"down.test\"\nruns = [\"React\"]\n",
+            &Rules::built_in(),
+        )
+        .unwrap();
+        let mut down = report_with("down.test", Vec::new());
+        down.error = Some("timed out after 10s".into());
+        let card = Scorecard::of(&known, &[down], &Rules::built_in());
+
+        assert_eq!(
+            scorecard(&card, PLAIN),
+            "RESULT  TARGET     TECHNOLOGY  DETAIL\n\
+             error   down.test              timed out after 10s\n\
+             \n\
+             0 of 1 sites in known.toml scored\n"
+        );
+    }
+
+    #[test]
+    fn a_scorecard_is_coloured_where_it_falls_short() {
+        let style = Style {
+            color: true,
+            ..PLAIN
+        };
+        let out = scorecard(&a_scorecard(), style);
+
+        // What fell short is red, what did better green, and no line ends
+        // in padding.
+        assert!(out.contains("\x1b[31mmissed\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[31mwrong\x1b[0m"), "{out:?}");
+        assert!(out.contains("\x1b[32mnow seen\x1b[0m"), "{out:?}");
+        assert!(out.lines().all(|line| !line.ends_with(' ')), "{out:?}");
+        assert!(!scorecard(&a_scorecard(), PLAIN).contains('\x1b'));
+    }
+
+    #[test]
+    fn a_scorecard_cannot_act_on_the_terminal() {
+        let mut card = a_scorecard();
+        card.file = "known\x1b[2J.toml".into();
+        for judged in &mut card.findings {
+            judged.evidence = vec!["header server: x\x1b]0;title\x07".into()];
+            judged.via = judged.via.as_ref().map(|via| format!("{via}\x1b[31m"));
+        }
+        card.unscored[0].error = "refused\r\nwrong  site.test  PHP".into();
+
+        let out = scorecard(&card, EXPLAINED);
+
+        assert!(!out.chars().any(|c| c.is_control() && c != '\n'), "{out:?}");
+        // Nothing a server sent can start a row of its own.
+        assert_eq!(
+            out.lines().filter(|line| line.starts_with("wrong")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_scorecard_as_json_holds_every_finding() {
+        let out = scorecard_json(&a_scorecard());
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        assert_eq!(parsed["file"], "known.toml");
+        assert_eq!(
+            (&parsed["sites"], &parsed["scored"]),
+            (&2.into(), &1.into())
+        );
+        assert_eq!(parsed["unnamed"], 1);
+        assert_eq!(
+            parsed["unscored"],
+            serde_json::json!([{"target": "down.test", "error": "timed out after 10s"}])
+        );
+        assert_eq!(
+            parsed["totals"],
+            serde_json::json!({
+                "known": 4, "found": 2, "missed": 1, "unseen": 1, "now_seen": 1,
+                "ruled_out": 2, "wrong": 1, "unlisted": 1,
+            })
+        );
+        assert_eq!(
+            parsed["technologies"][0],
+            serde_json::json!({
+                "name": "React", "category": "frontend", "known": 1, "found": 1,
+                "missed": 0, "unseen": 0, "wrong": 0, "unlisted": 0,
+            })
+        );
+        let findings = parsed["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 6);
+        assert_eq!(
+            findings[2],
+            serde_json::json!({
+                "target": "site.test",
+                "technology": "Node.js",
+                "verdict": "now_seen",
+                "confidence": 60,
+                "via": "api.site.test",
+                "evidence": ["header x-made-with: Node.js"],
+            })
+        );
+        assert_eq!(findings[1]["verdict"], "missed");
+        assert_eq!(findings[1]["confidence"], serde_json::Value::Null);
+        assert!(out.ends_with("}\n"));
     }
 
     #[test]
