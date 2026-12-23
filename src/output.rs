@@ -8,7 +8,7 @@
 use crate::detect::Detection;
 use crate::scan::{Probed, Report, ScriptsRead, status_line};
 use crate::score::{Scorecard, Verdict};
-use crate::text::{clean, pad, shorten_middle, truncate, width, wrap};
+use crate::text::{self, clean, pad, shorten_middle, truncate, width, wrap};
 
 const MIN_CARD_WIDTH: usize = 40;
 const MAX_CARD_WIDTH: usize = 80;
@@ -791,7 +791,26 @@ fn sums(card: &Scorecard, explained: bool) -> String {
 
 /// A scorecard as JSON, with every finding in it.
 pub fn scorecard_json(card: &Scorecard) -> String {
-    let mut out = serde_json::to_string_pretty(card).expect("a scorecard serializes to JSON");
+    let out = serde_json::to_string_pretty(card).expect("a scorecard serializes to JSON");
+    printable(&out)
+}
+
+/// `json` with a line end, and with the characters that a terminal acts on
+/// written as the escapes JSON has for them. It says the same to whatever
+/// reads it, and can be looked at.
+///
+/// The control characters below a space are escaped by the time JSON is
+/// written. The others can be in it only inside a string, the one place
+/// where JSON has anything that is not ASCII, and there an escape stands
+/// for the character.
+fn printable(json: &str) -> String {
+    let mut out = String::with_capacity(json.len() + 1);
+    for c in json.chars() {
+        match text::acts_on_a_terminal(c) && c != '\n' {
+            true => out.push_str(&format!("\\u{:04x}", u32::from(c))),
+            false => out.push(c),
+        }
+    }
     out.push('\n');
     out
 }
@@ -810,9 +829,8 @@ fn host_of(address: &str) -> String {
 }
 
 pub fn json(reports: &[Report]) -> String {
-    let mut out = serde_json::to_string_pretty(reports).expect("reports serialize to JSON");
-    out.push('\n');
-    out
+    let out = serde_json::to_string_pretty(reports).expect("reports serialize to JSON");
+    printable(&out)
 }
 
 fn summary(reports: &[Report], replayed: bool) -> String {
@@ -1412,6 +1430,33 @@ http://other.test:8080/app  CDN       Cloudflare           99%
         let last = "\n1 snapshot replayed: 4 technologies found\n";
         assert!(cards(&[a_stack()], 60, replayed).ends_with(last));
         assert!(table(&[a_stack()], replayed).ends_with(last));
+    }
+
+    #[test]
+    fn json_says_what_a_site_sent_without_letting_it_act_on_the_terminal() {
+        // An escape as eight bits read it, a delete, an order to write
+        // backwards, and the ones JSON escapes by itself.
+        let sent = "red\u{9b}31m del\u{7f} back\u{202e}wards \u{1b}[2J tab\t line\n é 日本 😀";
+        let mut report = a_stack();
+        report.notes = vec![sent.to_string()];
+        report.technologies[0].evidence = vec![sent.to_string()];
+
+        let out = json(&[report]);
+
+        // One line end closes each line, and nothing else is acted on.
+        let acted_on: Vec<char> = out
+            .chars()
+            .filter(|c| *c != '\n' && text::acts_on_a_terminal(*c))
+            .collect();
+        assert!(acted_on.is_empty(), "{acted_on:?}");
+        for escaped in ["\\u009b31m", "\\u007f", "\\u202ewards", "\\u001b[2J"] {
+            assert!(out.contains(escaped), "{escaped} is not in {out}");
+        }
+        // It reads back as what was sent, character for character.
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed[0]["notes"][0], sent);
+        assert_eq!(parsed[0]["technologies"][0]["evidence"][0], sent);
+        assert!(out.ends_with("]\n"));
     }
 
     #[test]

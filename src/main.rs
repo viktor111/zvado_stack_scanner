@@ -184,7 +184,8 @@ fn main() -> ExitCode {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("error: {error:#}");
+            // What went wrong may quote a file that someone else wrote.
+            eprintln!("{}", text::clean_lines(&format!("error: {error:#}")));
             ExitCode::from(2)
         }
     }

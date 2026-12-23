@@ -744,8 +744,12 @@ as text for `card` and `table`, and as one JSON object for `json`.
 
 Cards, tables and scorecards replace control characters and text-direction
 marks in anything the server sent with `�`, so a site cannot write escape
-sequences to your terminal or forge extra rows. JSON keeps the original text,
-escaped as JSON requires.
+sequences to your terminal or forge extra rows. Characters that take up no
+room are dropped past the first few in a row, so that megabytes of them
+cannot hide in one line. Error messages are treated the same, since they may
+quote a rules file or a snapshot that someone else wrote. JSON keeps the
+original text, with those characters written as `\u` escapes: it reads back
+as what the site sent, and can be looked at in a terminal as it is.
 
 ## Limitations
 
