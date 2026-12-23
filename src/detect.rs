@@ -827,6 +827,7 @@ mod tests {
             ("WordPress 6.4.2", "WordPress 6.4.2"),
             ("WordPress", "WordPress"),
             ("mkdocs-1.6.1, mkdocs-material-9.5.44", "MkDocs 1.6.1"),
+            ("zensical-0.0.67", "Zensical 0.0.67"),
             ("Docusaurus v4.0.0", "Docusaurus 4.0.0"),
             ("Gatsby 4.24.6", "Gatsby 4.24.6"),
         ] {
@@ -867,6 +868,119 @@ mod tests {
         );
         assert_eq!(summary(&detections), ["Ruby on Rails", "Ruby"]);
         assert_eq!(found(&detections, "Ruby on Rails").confidence, 98);
+    }
+
+    #[test]
+    fn rails_shows_in_the_scripts_it_brings() {
+        // Loaded through an import map, as a new application does.
+        let detections = real(
+            &[],
+            &page(
+                r#"<script type="importmap">{"imports": {"application": "/assets/application-ae34b86d.js", "@hotwired/turbo-rails": "/assets/turbo.min-9fd88cd5.js", "@rails/ujs": "/assets/@rails--ujs-2089e246.js"}}</script>"#,
+                "",
+            ),
+        );
+        assert_eq!(summary(&detections), ["Ruby on Rails", "Ruby"]);
+        assert_eq!(found(&detections, "Ruby on Rails").confidence, 85);
+
+        // And by what those scripts do, however they were bundled.
+        for code in [
+            r#"const csrfParam=()=>{const t=document.querySelector("meta[name=csrf-param]");return t&&t.content};"#,
+            r#"function u(){let e=document.querySelector(`meta[name="csrf-param"]`),t=document.querySelector(`meta[name="csrf-token"]`);return e&&t?{param:e.content,token:t.content}:null}"#,
+        ] {
+            let detections = coded(&[("https://site.test/packs/links-Bb_4vIIN.js", code)], "");
+            assert_eq!(found(&detections, "Ruby on Rails").confidence, 80, "{code}");
+        }
+
+        // Yii keeps a tag of the same name, and looks it up with jQuery.
+        let detections = coded(
+            &[(
+                "https://site.test/assets/yii.js",
+                "getCsrfParam: function () { return $('meta[name=csrf-param]').attr('content'); }",
+            )],
+            "",
+        );
+        assert!(!names(&detections).contains(&"Ruby on Rails"));
+        // And the token alone is what many frameworks put in a tag.
+        let detections = coded(
+            &[(
+                "https://site.test/app.js",
+                r#"document.querySelector("meta[name=csrf-token]").content"#,
+            )],
+            "",
+        );
+        assert!(!names(&detections).contains(&"Ruby on Rails"));
+    }
+
+    #[test]
+    fn a_phoenix_application() {
+        // A page that LiveView renders.
+        let detections = real(
+            &[],
+            &page(
+                r#"<link phx-track-static rel="stylesheet" href="/assets/app-c275531ea4e6a5956feff2fa6cbd61cc.css?vsn=d">"#,
+                r#"<div id="phx-GPP5zGuuDXgbJLpC" data-phx-main data-phx-session="SFMyNTY.g2gDaAJhBnQAAAAJdwJpZG0AAAAUcGh4" data-phx-static="SFMyNTY.g2gDaAJhBnQAAAADdwJpZG0AAAAU">"#,
+            ),
+        );
+        assert_eq!(summary(&detections), ["Phoenix"]);
+        assert_eq!(found(&detections, "Phoenix").confidence, 95);
+
+        // One that is rendered once, in the layout every application starts
+        // with.
+        let detections = real(
+            &[],
+            &page(
+                r#"<script defer phx-track-static type="text/javascript" src="/assets/app-7d4b37ee.js"></script>"#,
+                "",
+            ),
+        );
+        assert_eq!(found(&detections, "Phoenix").confidence, 90);
+
+        // A page that writes about it.
+        let detections = real(
+            &[],
+            &page(
+                "",
+                "<p>Mark the tags with phx-track-static. The element gets data-phx-main, and \
+                 data-phx-session=\"…\" holds the session.</p>",
+            ),
+        );
+        assert!(detections.is_empty(), "{detections:?}");
+    }
+
+    #[test]
+    fn a_picture_kept_by_wordpress_does_not_make_a_page_wordpress() {
+        // As on a page of Jenkins that shows the logo of another project.
+        let detections = real(
+            &[],
+            &page(
+                "",
+                r#"<img src="https://other.test/wp-content/uploads/2018/01/logo-dark.svg" alt="Folder">"#,
+            ),
+        );
+        assert!(summary(&detections).is_empty());
+        assert_eq!(found(&detections, "WordPress").confidence, 30);
+
+        // What only a page made by WordPress loads still says so.
+        for body in [
+            r#"<link rel="stylesheet" href="https://site.test/wp-content/themes/twentytwentyfour/style.css">"#,
+            r#"<script src="/wp-content/plugins/akismet/_inc/akismet.js"></script>"#,
+            r#"<script src="/wp-includes/js/wp-emoji-release.min.js"></script>"#,
+            r#"<link rel="stylesheet" href="/wp-content/cache/min/1/style.css">"#,
+        ] {
+            let detections = real(&[], &page(body, ""));
+            assert_eq!(found(&detections, "WordPress").confidence, 90, "{body}");
+        }
+    }
+
+    #[test]
+    fn mkdocs_is_recognised_by_the_themes_it_comes_with() {
+        // They have no generator tag, and sign the front page.
+        let detections = real(
+            &[],
+            "<html><body><p>hello</p></body></html>\n<!--\nMkDocs version : 1.5.3\nBuild Date UTC : 2024-08-30 12:33:35.584562+00:00\n-->\n",
+        );
+        assert_eq!(summary(&detections), ["MkDocs 1.5.3"]);
     }
 
     #[test]
@@ -1055,7 +1169,11 @@ mod tests {
                 "Ruby on Rails",
             ),
             (
-                "<h1>The page you were looking for doesn&#39;t exist.</h1>",
+                "<h1>The page you were looking for doesn&#39;t exist.</h1>\n<p>You may have mistyped the address or the page may have moved.</p>",
+                "Ruby on Rails",
+            ),
+            (
+                "<title>The page you were looking for doesn't exist (404)</title>",
                 "Ruby on Rails",
             ),
             (r#"{"status":404,"error":"Not Found"}"#, "Ruby on Rails"),
@@ -1270,6 +1388,11 @@ mod tests {
                 "Apache",
             ),
             ("<p>404 page not found, sorry</p>", "Go"),
+            // What a site of any kind may say, as wordpress.com does.
+            (
+                "<p>Sorry, the page you were looking for doesn’t exist or has been moved.</p>",
+                "Ruby on Rails",
+            ),
             (
                 r#"{"status":404,"error":"Not Found","path":"/x"}"#,
                 "Ruby on Rails",
@@ -1471,6 +1594,30 @@ mod tests {
     }
 
     #[test]
+    fn code_that_looks_for_reacts_errors_is_not_taken_for_react() {
+        // As Sentry's tracker tells React's messages from others.
+        let detections = coded(
+            &[(
+                "https://site.test/media/js/sentry.d1770d77b071.js",
+                r#"const An=/Minified React error #\d+;/i;function Rn(t){return t&&An.test(t.message)}let l=/Minified React error #(?<invariant>\d+)/"#,
+            )],
+            "",
+        );
+        assert!(detections.is_empty(), "{detections:#?}");
+
+        // React says it by putting the message together, in whatever
+        // quotes the bundler chose.
+        for code in [
+            r#"return"Minified React error #"+e+"; visit "+t+" for the full message""#,
+            "return`Minified React error #`+e+`; visit `+t",
+            "throw Error(`Minified React error #${e}; visit ${t}`)",
+        ] {
+            let detections = coded(&[("https://site.test/assets/vendor.js", code)], "");
+            assert_eq!(found(&detections, "React").confidence, 95, "{code}");
+        }
+    }
+
+    #[test]
     fn what_is_built_on_part_of_vue_is_not_taken_for_vue() {
         // Alpine.js as it is served, with the comments of what went into it.
         let detections = coded(
@@ -1615,7 +1762,7 @@ mod tests {
         let detections = coded(
             &[(
                 "https://site.test/a.js?x=\u{1b}[31m",
-                "/*! jQuery v3.7.1\u{1b}[2J | (c) x */var a='\u{1b}[31mMinified React error #\u{7}'",
+                "/*! jQuery v3.7.1\u{1b}[2J | (c) x */var a='\u{1b}[31mMinified React error #'\u{b}+e+'\u{7}'",
             )],
             "",
         );

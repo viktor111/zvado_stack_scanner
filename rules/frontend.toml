@@ -17,7 +17,10 @@ signals = [
   # What react-dom tells the developer tools about itself.
   { where = "code", pattern = '''\bversion:\s*["'`](?<version>\d+\.\d+\.\d+)[^"'`]{0,40}["'`],\s*rendererPackageName:\s*["'`]react-dom["'`]''', weight = 0.95 },
   { where = "code", pattern = '''rendererPackageName:\s*["'`]react-dom["'`]''', weight = 0.95 },
-  { where = "code", pattern = 'Minified React error #', weight = 0.95 },
+  # The message react-dom puts together for an error in production.
+  # Error trackers carry the same words in a pattern they look for
+  # such messages with, which is not React.
+  { where = "code", pattern = '''Minified React error #(?:["'`]\s*\+|\$\{)''', weight = 0.95 },
   # Any renderer built on React's reconciler says this.
   { where = "code", pattern = '''\breconcilerVersion:\s*["'`](?<version>\d+\.\d+\.\d+)''', weight = 0.9 },
   { where = "code", pattern = '@license React v(?<version>\d+\.\d+\.\d+)', weight = 0.9 },

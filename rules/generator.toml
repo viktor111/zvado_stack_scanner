@@ -62,4 +62,14 @@ name = "MkDocs"
 category = "generator"
 signals = [
   { where = "meta", name = "generator", pattern = '^mkdocs-(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+  # Its own themes have no generator tag, and sign the front page in
+  # a comment.
+  { where = "html", pattern = '<!--\s*MkDocs version : (?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+]
+
+[[tech]]
+name = "Zensical"
+category = "generator"
+signals = [
+  { where = "meta", name = "generator", pattern = '^zensical-(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
 ]

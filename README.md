@@ -327,7 +327,10 @@ category = "cms"
 implies = ["PHP"]
 signals = [
   { where = "meta", name = "generator", pattern = '^WordPress(?: (?<version>\d+\.\d+(?:\.\d+)?(?:-[0-9a-z.-]+)?))?', weight = 0.99 },
-  { where = "html", pattern = '/wp-(?:content/(?:themes|plugins|uploads)|includes)/', weight = 0.9 },
+  { where = "html", pattern = '/wp-(?:content/(?:themes|plugins|mu-plugins|cache)|includes)/', weight = 0.9 },
+  # A picture kept by WordPress may be shown on any page, of another
+  # site too.
+  { where = "html", pattern = '/wp-content/uploads/', weight = 0.3 },
   { where = "header", name = "link", pattern = 'rel="https://api\.w\.org/"', weight = 0.95 },
   { where = "header", name = "x-pingback", pattern = '/xmlrpc\.php$', weight = 0.8 },
   { where = "cookie", pattern = '^wordpress_|^wp-settings-', weight = 0.95 },
@@ -530,6 +533,8 @@ JSON requires.
   Rspack. Other libraries are found only by what the page or the server says.
 - Rspack imitates webpack's output, so many sites built with it show as
   webpack.
+- Remix is recognised as it was when it was built on React. Remix 3, which
+  is not, goes unseen.
 - A version read from code is the version of that library. From a licence
   comment it is exact; Svelte gives only its major version.
 - Text is matched wherever it appears, so a page that merely writes about a

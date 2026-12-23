@@ -104,9 +104,17 @@ signals = [
   { where = "cookie", pattern = '^_[a-z0-9_]+_session$', weight = 0.6 },
   # Rack's timing header: any Rack application may send it.
   { where = "header", name = "x-runtime", pattern = '^\d+\.\d+$', weight = 0.4 },
+  # What rails-ujs and Turbo's Rails integration are loaded as through
+  # an import map.
+  { where = "html", pattern = '"@(?:rails/ujs|hotwired/turbo-rails)"\s*:', weight = 0.85 },
+  # How Rails' own scripts look up the name of the token parameter,
+  # which its pages keep in a tag of this name.
+  { where = "code", pattern = '''querySelector\(["'`]meta\[name=["']?csrf-param["']?\]''', weight = 0.8 },
   # The page a new application comes with, and what one made to be
-  # an API answers.
-  { where = "error-page", pattern = '''The page you were looking for doesn(?:'|&#39;|’)t exist''', weight = 0.9 },
+  # an API answers. "The page you were looking for doesn't exist" by
+  # itself is what many sites say, so it is the rest that counts.
+  { where = "error-page", pattern = '''<title>The page you were looking for doesn(?:'|&#39;|’)t exist \(404(?: Not Found)?\)</title>''', weight = 0.9 },
+  { where = "error-page", pattern = 'You may have mistyped the address or the page may have moved\.', weight = 0.9 },
   { where = "error-page", pattern = '^\s*\{"status":\s*404,\s*"error":\s*"Not Found"\}\s*$', weight = 0.7 },
 ]
 
@@ -242,6 +250,10 @@ signals = [
 name = "Phoenix"
 category = "backend"
 signals = [
+  # What LiveView writes on the element it takes over, and how a
+  # page asks to be reloaded when its styles and scripts change.
+  { where = "html", pattern = '\sdata-phx-(?:session|static)="[\w.-]{20}', weight = 0.95 },
+  { where = "html", pattern = '<(?:link|script)\s[^>]*\bphx-track-static\b', weight = 0.9 },
   # The whole of what its API answers for a path it does not have.
   { where = "error-page", pattern = '^\s*\{"errors":\s*\{"detail":\s*"Not Found"\}\}\s*$', weight = 0.8 },
   # The session cookie of a new application, named after it.

@@ -7,7 +7,10 @@ category = "cms"
 implies = ["PHP"]
 signals = [
   { where = "meta", name = "generator", pattern = '^WordPress(?: (?<version>\d+\.\d+(?:\.\d+)?(?:-[0-9a-z.-]+)?))?', weight = 0.99 },
-  { where = "html", pattern = '/wp-(?:content/(?:themes|plugins|uploads)|includes)/', weight = 0.9 },
+  { where = "html", pattern = '/wp-(?:content/(?:themes|plugins|mu-plugins|cache)|includes)/', weight = 0.9 },
+  # A picture kept by WordPress may be shown on any page, of another
+  # site too.
+  { where = "html", pattern = '/wp-content/uploads/', weight = 0.3 },
   { where = "header", name = "link", pattern = 'rel="https://api\.w\.org/"', weight = 0.95 },
   { where = "header", name = "x-pingback", pattern = '/xmlrpc\.php$', weight = 0.8 },
   { where = "cookie", pattern = '^wordpress_|^wp-settings-', weight = 0.95 },
