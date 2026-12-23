@@ -1,0 +1,41 @@
+# Content delivery networks.
+# The form of a rule is described under "Rules" in the README.
+
+[[tech]]
+name = "Cloudflare"
+category = "cdn"
+signals = [
+  { where = "header", name = "cf-ray", weight = 0.99 },
+  { where = "header", name = "cf-cache-status", weight = 0.99 },
+  { where = "header", name = "server", pattern = '^cloudflare$', weight = 0.99 },
+]
+
+[[tech]]
+name = "CloudFront"
+category = "cdn"
+implies = ["AWS"]
+signals = [
+  { where = "header", name = "x-amz-cf-id", weight = 0.99 },
+  { where = "header", name = "x-amz-cf-pop", weight = 0.99 },
+  { where = "header", name = "via", pattern = '\.cloudfront\.net \(CloudFront\)', weight = 0.99 },
+  { where = "header", name = "x-cache", pattern = 'from cloudfront$', weight = 0.99 },
+]
+
+[[tech]]
+name = "Fastly"
+category = "cdn"
+# Fastly is built on Varnish and says so in its headers.
+excludes = ["Varnish"]
+signals = [
+  { where = "header", name = "x-fastly-request-id", weight = 0.99 },
+  { where = "header", name = "x-served-by", pattern = '^cache-[a-z0-9-]+', weight = 0.9 },
+]
+
+[[tech]]
+name = "Akamai"
+category = "cdn"
+signals = [
+  { where = "header", name = "server", pattern = '^AkamaiGHost|^AkamaiNetStorage', weight = 0.99 },
+  { where = "header", name = "x-akamai-transformed", weight = 0.99 },
+  { where = "header", name = "server-timing", pattern = '\bak_p\b', weight = 0.9 },
+]

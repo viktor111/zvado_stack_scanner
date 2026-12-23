@@ -1,0 +1,65 @@
+# Static site generators.
+# The form of a rule is described under "Rules" in the README.
+
+[[tech]]
+name = "Gatsby"
+category = "generator"
+implies = ["React"]
+signals = [
+  { where = "meta", name = "generator", pattern = '^Gatsby(?: (?<version>\d+\.\d+\.\d+(?:-[0-9a-z.]+)?))?', weight = 0.99 },
+  { where = "html", pattern = 'id="___gatsby"', weight = 0.95 },
+]
+
+[[tech]]
+name = "Astro"
+category = "generator"
+signals = [
+  { where = "meta", name = "generator", pattern = '^Astro(?: v(?<version>\d+\.\d+\.\d+(?:-[0-9a-z.]+)?))?', weight = 0.99 },
+  { where = "html", pattern = '<astro-island[\s>]', weight = 0.95 },
+  { where = "html", pattern = '/_astro/', weight = 0.9 },
+]
+
+[[tech]]
+name = "Docusaurus"
+category = "generator"
+implies = ["React"]
+signals = [
+  { where = "meta", name = "generator", pattern = '^Docusaurus(?: v(?<version>\d+\.\d+\.\d+(?:-[0-9a-z.]+)?))?', weight = 0.99 },
+  { where = "html", pattern = 'id="__docusaurus"', weight = 0.95 },
+]
+
+[[tech]]
+name = "VitePress"
+category = "generator"
+implies = ["Vue.js"]
+signals = [
+  { where = "meta", name = "generator", pattern = '^VitePress(?: v(?<version>\d+\.\d+\.\d+(?:-[0-9a-z.]+)?))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "Hugo"
+category = "generator"
+signals = [
+  { where = "meta", name = "generator", pattern = '^Hugo(?: (?<version>\d+\.\d+(?:\.\d+)?))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "Jekyll"
+category = "generator"
+signals = [
+  { where = "meta", name = "generator", pattern = '^Jekyll(?: v(?<version>\d+\.\d+\.\d+(?:-[0-9a-z.]+)?))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "Eleventy"
+category = "generator"
+signals = [
+  { where = "meta", name = "generator", pattern = '^Eleventy\b(?:[^,]*? v(?<version>\d+\.\d+\.\d+(?:-[0-9a-z.]+)?))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "MkDocs"
+category = "generator"
+signals = [
+  { where = "meta", name = "generator", pattern = '^mkdocs-(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.99 },
+]

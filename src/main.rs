@@ -1,0 +1,673 @@
+//! Scans websites and reports the technology stack they appear to run on.
+
+mod cert;
+mod detect;
+mod fetch;
+mod guard;
+mod output;
+mod page;
+mod rules;
+mod scan;
+mod snapshot;
+mod store;
+mod target;
+#[cfg(test)]
+mod testing;
+mod text;
+
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use clap::{Parser, ValueEnum};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+use crate::fetch::Fetcher;
+use crate::output::Style;
+use crate::rules::Rules;
+use crate::scan::{Report, Scanner};
+use crate::store::Store;
+use crate::target::Target;
+
+/// Card width when the terminal's cannot be determined.
+const DEFAULT_WIDTH: usize = 80;
+
+/// Longest piece of a rejected target quoted in an error message.
+const MAX_QUOTED_TARGET: usize = 80;
+
+/// Scan websites and report the stack each appears to run on: frontend and
+/// backend frameworks, CMS, build tool, web server, hosting and CDN, each
+/// with a confidence score.
+///
+/// Only what a browser would load is requested: the page, and the scripts
+/// it names. Everything is inferred from what the server sends back, so a
+/// result is an informed guess, and a site can hide or fake what it runs on.
+///
+/// Exits with 0 when every target was scanned, 1 when any could not be, and
+/// 2 on a usage error.
+#[derive(Parser)]
+#[command(name = "zss", version)]
+struct Cli {
+    /// Pages to scan: HOST, HOST:PORT, either with a path, or an http(s) URL
+    #[arg(value_name = "TARGET")]
+    targets: Vec<String>,
+
+    /// Read more targets from a file, one per line ('-' for stdin; '#' starts a comment)
+    #[arg(short, long, value_name = "PATH")]
+    file: Option<PathBuf>,
+
+    /// Seconds allowed per attempt for a target: its redirects, its page and
+    /// the page's scripts
+    #[arg(short, long, default_value_t = 10, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    timeout: u64,
+
+    /// Extra attempts for a target that cannot be reached
+    #[arg(short, long, default_value_t = 1, value_name = "N")]
+    retries: u32,
+
+    /// Number of targets scanned at the same time
+    #[arg(short = 'j', long, default_value_t = 16, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    concurrency: u64,
+
+    /// Leave out technologies less likely than this many percent
+    #[arg(short, long, default_value_t = 50, value_name = "PERCENT", value_parser = clap::value_parser!(u8).range(0..=100))]
+    min_confidence: u8,
+
+    /// List the evidence behind each technology
+    #[arg(short, long)]
+    explain: bool,
+
+    /// Scan sites whose certificate cannot be verified as well
+    #[arg(short = 'k', long)]
+    insecure: bool,
+
+    /// Read the page only, without fetching the scripts it loads
+    #[arg(long)]
+    no_scripts: bool,
+
+    /// Let a site on the public internet lead the scan to private addresses,
+    /// by a redirect or by the scripts it loads
+    #[arg(long)]
+    allow_private: bool,
+
+    /// What to send as the User-Agent header
+    #[arg(short = 'A', long, value_name = "STRING", default_value = concat!("zss/", env!("CARGO_PKG_VERSION")))]
+    user_agent: String,
+
+    /// Read more rules from a TOML file. A technology in it takes the place
+    /// of a built-in one of the same name. May be given more than once
+    #[arg(long, value_name = "PATH")]
+    rules: Vec<PathBuf>,
+
+    /// Keep what each site sent in a file in this directory, for --replay
+    #[arg(long, value_name = "DIR")]
+    save_snapshots: Option<PathBuf>,
+
+    /// Judge saved snapshots again in place of scanning: snapshot files, or
+    /// directories of them. Nothing is requested
+    #[arg(long, value_name = "PATH", num_args = 1.., conflicts_with_all = ["targets", "file", "save_snapshots"])]
+    replay: Vec<PathBuf>,
+
+    /// Output format
+    #[arg(short, long, value_enum, default_value_t = Format::Card)]
+    output: Format,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Format {
+    /// Each site's stack drawn as a card
+    Card,
+    /// One row per technology
+    Table,
+    /// Machine-readable array of reports
+    Json,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("error: cannot start: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let outcome = runtime.block_on(run(cli));
+    // A DNS lookup abandoned at its timeout keeps a thread busy until the
+    // system resolver gives up. The results are out; do not wait for it.
+    runtime.shutdown_background();
+
+    match outcome {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::from(1),
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// Scans everything `cli` asks for and prints the result. Returns whether
+/// every target was scanned.
+async fn run(cli: Cli) -> Result<bool> {
+    let rules = load_rules(&cli.rules)?;
+    let mut unsaved = 0;
+    let reports = if cli.replay.is_empty() {
+        let scanner = scanner(&cli, rules)?;
+        let reports = scan(&cli, scanner.clone()).await?;
+        unsaved = scanner.unsaved();
+        reports
+    } else {
+        replay(&cli.replay, &rules, cli.min_confidence)?
+    };
+
+    let style = Style {
+        color: io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        explain: cli.explain,
+        replayed: !cli.replay.is_empty(),
+    };
+    let rendered = match cli.output {
+        Format::Card => {
+            let width = terminal_size::terminal_size()
+                .map_or(DEFAULT_WIDTH, |(width, _)| usize::from(width.0));
+            output::cards(&reports, width, style)
+        }
+        Format::Table => output::table(&reports, style),
+        Format::Json => output::json(&reports),
+    };
+    let mut stdout = io::stdout().lock();
+    match stdout
+        .write_all(rendered.as_bytes())
+        .and_then(|()| stdout.flush())
+    {
+        Ok(()) => {}
+        // The reader has gone away (e.g. `| head`), which is its business.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+        Err(error) => return Err(error).context("cannot write the results"),
+    }
+
+    // The reports say which, and why.
+    match unsaved {
+        0 => {}
+        1 => bail!("1 snapshot could not be saved"),
+        count => bail!("{count} snapshots could not be saved"),
+    }
+    Ok(reports.iter().all(|report| report.error.is_none()))
+}
+
+/// The rules to go by: the built-in ones, with those of `files` on top.
+fn load_rules(files: &[PathBuf]) -> Result<Arc<Rules>> {
+    if files.is_empty() {
+        return Ok(Rules::built_in());
+    }
+    let mut texts = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(file)
+            .with_context(|| format!("cannot read rules file {}", file.display()))?;
+        texts.push((file.display().to_string(), text));
+    }
+    let rules = Rules::with(
+        texts
+            .iter()
+            .map(|(file, text)| (file.as_str(), text.as_str())),
+    )?;
+    Ok(Arc::new(rules))
+}
+
+/// What the snapshots that `paths` stand for say, going by `rules`. A path
+/// that cannot be read is a usage error. A file found in a directory that
+/// turns out not to be a snapshot becomes an error report instead, as does
+/// a file that was named.
+fn replay(paths: &[PathBuf], rules: &Rules, min_confidence: u8) -> Result<Vec<Report>> {
+    let mut files = Vec::new();
+    for path in paths {
+        let found =
+            store::files(path).with_context(|| format!("cannot read {}", path.display()))?;
+        if found.is_empty() {
+            bail!("no snapshots (.json files) in {}", path.display());
+        }
+        files.extend(found);
+    }
+    Ok(files
+        .iter()
+        .map(|file| match store::load(file) {
+            Ok((target, snapshot)) => Report::of(&target, snapshot, rules, min_confidence),
+            Err(reason) => Report::unreadable_snapshot(file, reason),
+        })
+        .collect())
+}
+
+/// The scanner that `cli` describes.
+fn scanner(cli: &Cli, rules: Arc<Rules>) -> Result<Arc<Scanner>> {
+    let store = match &cli.save_snapshots {
+        Some(dir) => Some(
+            Store::open(dir)
+                .with_context(|| format!("cannot save snapshots to {}", dir.display()))?,
+        ),
+        None => None,
+    };
+    let fetcher = Fetcher::new(fetch::Options {
+        timeout: Duration::from_secs(cli.timeout),
+        user_agent: cli.user_agent.clone(),
+        insecure: cli.insecure,
+        scripts: !cli.no_scripts,
+        allow_private: cli.allow_private,
+    })
+    .context("cannot set up the HTTP client (is --user-agent printable text?)")?;
+    Ok(Arc::new(Scanner::new(
+        fetcher,
+        rules,
+        store,
+        scan::Options {
+            retries: cli.retries,
+            min_confidence: cli.min_confidence,
+        },
+    )))
+}
+
+/// Scans the targets `cli` names, returning a report for each entry in the
+/// order given.
+async fn scan(cli: &Cli, scanner: Arc<Scanner>) -> Result<Vec<Report>> {
+    let entries = collect_entries(cli)?;
+    let concurrency = usize::try_from(cli.concurrency)
+        .unwrap_or(usize::MAX)
+        .min(Semaphore::MAX_PERMITS);
+
+    // Entries that are not targets already have their report; the rest are
+    // scanned, and each result takes its entry's place in the order given.
+    let targets: Vec<Target> = entries
+        .iter()
+        .filter_map(|entry| entry.as_ref().ok().cloned())
+        .collect();
+    let mut scanned = scan_all(scanner, targets, concurrency).await?.into_iter();
+    Ok(entries
+        .into_iter()
+        .map(|entry| match entry {
+            Ok(_) => scanned.next().expect("one report per target"),
+            Err(report) => report,
+        })
+        .collect())
+}
+
+/// What to scan, in the order asked for. An unusable target given on the
+/// command line is a usage error. One in a targets file becomes an error
+/// report instead, so that a single bad line cannot cancel a whole run.
+fn collect_entries(cli: &Cli) -> Result<Vec<Result<Target, Report>>> {
+    let mut entries = Vec::new();
+    for input in &cli.targets {
+        let target = Target::parse(input).map_err(|reason| {
+            let quoted = text::truncate(input, MAX_QUOTED_TARGET);
+            anyhow::anyhow!("invalid target {quoted:?}: {reason}")
+        })?;
+        entries.push(Ok(target));
+    }
+
+    if let Some(path) = &cli.file {
+        let content = if path == Path::new("-") {
+            let mut content = String::new();
+            io::stdin()
+                .read_to_string(&mut content)
+                .context("cannot read targets from stdin")?;
+            content
+        } else {
+            std::fs::read_to_string(path)
+                .with_context(|| format!("cannot read targets file {}", path.display()))?
+        };
+        // Editors on Windows start UTF-8 files with a byte order mark.
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        for line in content.lines() {
+            // A fragment never reaches the server, so nothing is lost by
+            // reading every '#' as the start of a comment.
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            entries
+                .push(Target::parse(line).map_err(|reason| Report::invalid_target(line, &reason)));
+        }
+    }
+
+    if entries.is_empty() {
+        bail!("no targets given (pass HOST or URL arguments, --file or --replay; see --help)");
+    }
+    Ok(entries)
+}
+
+/// Scans `targets` with at most `concurrency` in flight, returning reports in
+/// the order the targets were given.
+async fn scan_all(
+    scanner: Arc<Scanner>,
+    targets: Vec<Target>,
+    concurrency: usize,
+) -> Result<Vec<Report>> {
+    let permits = Arc::new(Semaphore::new(concurrency));
+    let mut tasks = JoinSet::new();
+    for (index, target) in targets.into_iter().enumerate() {
+        let scanner = scanner.clone();
+        let permits = permits.clone();
+        tasks.spawn(async move {
+            let _permit = permits
+                .acquire_owned()
+                .await
+                .expect("semaphore is never closed");
+            (index, scanner.scan(&target).await)
+        });
+    }
+
+    let mut reports = Vec::with_capacity(tasks.len());
+    while let Some(result) = tasks.join_next().await {
+        reports.push(result.context("scan task failed")?);
+    }
+    reports.sort_by_key(|(index, _)| *index);
+    Ok(reports.into_iter().map(|(_, report)| report).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
+
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Cli, ErrorKind> {
+        Cli::try_parse_from([&["zss"], args].concat()).map_err(|error| error.kind())
+    }
+
+    #[test]
+    fn command_line_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn defaults_are_what_the_help_says() {
+        let cli = parse(&["site.test"]).unwrap();
+        assert_eq!(cli.targets, ["site.test"]);
+        assert_eq!((cli.timeout, cli.retries, cli.concurrency), (10, 1, 16));
+        assert_eq!(cli.min_confidence, 50);
+        assert!(!cli.explain && !cli.insecure);
+        // Scripts are read, and a public site is held to public addresses,
+        // unless asked otherwise.
+        assert!(!cli.no_scripts && !cli.allow_private);
+        assert_eq!(cli.user_agent, concat!("zss/", env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn scripts_and_the_guard_can_be_turned_off() {
+        let cli = parse(&["site.test", "--no-scripts", "--allow-private"]).unwrap();
+        assert!(cli.no_scripts && cli.allow_private);
+    }
+
+    #[test]
+    fn options_that_make_no_sense_are_refused() {
+        for args in [
+            ["site.test", "--min-confidence", "101"],
+            ["site.test", "--timeout", "0"],
+            ["site.test", "--concurrency", "0"],
+        ] {
+            assert_eq!(
+                parse(&args).err(),
+                Some(ErrorKind::ValueValidation),
+                "{args:?}"
+            );
+        }
+        assert_eq!(
+            parse(&["site.test", "--output", "xml"]).err(),
+            Some(ErrorKind::InvalidValue)
+        );
+    }
+
+    #[test]
+    fn an_unusable_target_on_the_command_line_is_a_usage_error() {
+        let cli = parse(&["site.test", "ftp://files.test"]).unwrap();
+        let error = collect_entries(&cli).err().unwrap().to_string();
+        assert!(
+            error.starts_with("invalid target \"ftp://files.test\""),
+            "{error}"
+        );
+
+        let error = collect_entries(&parse(&[]).unwrap())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.starts_with("no targets given"), "{error}");
+    }
+
+    #[test]
+    fn an_unusable_line_in_a_targets_file_becomes_an_error_report() {
+        let path = std::env::temp_dir().join(format!("zss-targets-{}.txt", std::process::id()));
+        std::fs::write(
+            &path,
+            "\u{feff}# production\nsite.test\n\n  app.test:8443/login  # the app\nftp://files.test\nsite.test/docs#install\n",
+        )
+        .unwrap();
+        let cli = parse(&["first.test", "--file", path.to_str().unwrap()]).unwrap();
+
+        let entries = collect_entries(&cli);
+        std::fs::remove_file(&path).unwrap();
+
+        let shown: Vec<String> = entries
+            .unwrap()
+            .into_iter()
+            .map(|entry| match entry {
+                Ok(target) => target.to_string(),
+                Err(report) => format!("{}: {}", report.target, report.error.unwrap()),
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "first.test",
+                "site.test",
+                "app.test:8443/login",
+                "ftp://files.test: invalid target: unsupported scheme \"ftp\" (only http and https can be scanned)",
+                "site.test/docs",
+            ]
+        );
+    }
+
+    #[test]
+    fn rules_and_snapshots_are_asked_for_by_path() {
+        let cli = parse(&[
+            "site.test",
+            "--rules",
+            "a.toml",
+            "--rules",
+            "b.toml",
+            "--save-snapshots",
+            "kept",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.rules,
+            [PathBuf::from("a.toml"), PathBuf::from("b.toml")]
+        );
+        assert_eq!(cli.save_snapshots, Some(PathBuf::from("kept")));
+        assert!(cli.replay.is_empty());
+
+        // As a shell hands over `--replay kept/*.json`.
+        let cli = parse(&[
+            "--replay",
+            "kept/a.json",
+            "kept/b.json",
+            "-m",
+            "0",
+            "--replay",
+            "more",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.replay,
+            [
+                PathBuf::from("kept/a.json"),
+                PathBuf::from("kept/b.json"),
+                PathBuf::from("more")
+            ]
+        );
+        assert_eq!(cli.min_confidence, 0);
+        assert!(cli.targets.is_empty());
+    }
+
+    #[test]
+    fn replaying_does_not_mix_with_scanning() {
+        for args in [
+            &["site.test", "--replay", "kept"][..],
+            &["--replay", "kept", "--file", "sites.txt"],
+            &["--replay", "kept", "--save-snapshots", "again"],
+        ] {
+            assert_eq!(
+                parse(args).err(),
+                Some(ErrorKind::ArgumentConflict),
+                "{args:?}"
+            );
+        }
+        // What follows --replay is a path, not a target.
+        let cli = parse(&["--replay", "kept", "site.test"]).unwrap();
+        assert!(cli.targets.is_empty());
+        assert_eq!(cli.replay.len(), 2);
+    }
+
+    /// A snapshot of a visit to `site`, saved in `dir`.
+    fn saved(dir: &Path, site: &str, headers: &[(&str, &str)]) -> PathBuf {
+        let target = Target::parse(site).unwrap();
+        Store::open(dir)
+            .unwrap()
+            .save(&target, &testing::snapshot(headers, "<p>hello</p>"))
+            .unwrap()
+    }
+
+    fn technologies(report: &Report) -> Vec<&str> {
+        report
+            .technologies
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_directory_of_snapshots_is_replayed_in_the_order_of_its_files() {
+        let scratch = testing::Scratch::new();
+        saved(&scratch.0, "b.test", &[("server", "nginx/1.25.3")]);
+        saved(&scratch.0, "a.test/shop", &[("x-powered-by", "Express")]);
+        scratch.write("c.json", "{ not json");
+        scratch.write("notes.txt", "not a snapshot, and not taken for one");
+
+        let reports = replay(std::slice::from_ref(&scratch.0), &Rules::built_in(), 50).unwrap();
+
+        let targets: Vec<&str> = reports.iter().map(|r| r.target.as_str()).collect();
+        let broken = scratch.0.join("c.json").display().to_string();
+        assert_eq!(targets, ["a.test/shop", "b.test", broken.as_str()]);
+        assert_eq!(technologies(&reports[0]), ["Express", "Node.js"]);
+        assert_eq!(technologies(&reports[1]), ["nginx"]);
+        assert_eq!(
+            reports[1].technologies[0].version.as_deref(),
+            Some("1.25.3")
+        );
+        assert_eq!(reports[1].url.as_deref(), Some("https://b.test/"));
+        let error = reports[2].error.as_deref().unwrap();
+        assert!(error.starts_with("not a snapshot: "), "{error}");
+    }
+
+    #[test]
+    fn snapshots_can_be_named_one_by_one_and_more_than_once() {
+        let scratch = testing::Scratch::new();
+        let a = saved(&scratch.0, "a.test", &[("server", "nginx")]);
+        let b = saved(&scratch.0, "b.test", &[("server", "caddy")]);
+
+        let reports = replay(&[b, a.clone(), a], &Rules::built_in(), 50).unwrap();
+
+        let targets: Vec<&str> = reports.iter().map(|r| r.target.as_str()).collect();
+        assert_eq!(targets, ["b.test", "a.test", "a.test"]);
+    }
+
+    #[test]
+    fn replaying_keeps_to_the_confidence_asked_for() {
+        let scratch = testing::Scratch::new();
+        let file = saved(&scratch.0, "a.test", &[("set-cookie", "XSRF-TOKEN=abc")]);
+
+        let sure = replay(std::slice::from_ref(&file), &Rules::built_in(), 90).unwrap();
+        let all = replay(&[file], &Rules::built_in(), 0).unwrap();
+
+        assert!(sure[0].technologies.is_empty());
+        assert_eq!(sure[0].hidden, all[0].technologies.len());
+        assert!(!all[0].technologies.is_empty());
+    }
+
+    #[test]
+    fn nothing_to_replay_is_a_usage_error() {
+        let scratch = testing::Scratch::new();
+        scratch.write("notes.txt", "");
+
+        let error = replay(std::slice::from_ref(&scratch.0), &Rules::built_in(), 50).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("no snapshots (.json files) in {}", scratch.0.display())
+        );
+
+        let missing = scratch.0.join("missing");
+        let error = replay(std::slice::from_ref(&missing), &Rules::built_in(), 50).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("cannot read {}", missing.display())
+        );
+    }
+
+    #[test]
+    fn without_rules_of_ones_own_the_built_in_ones_are_used() {
+        let rules = load_rules(&[]).unwrap();
+        assert_eq!(rules.techs().len(), Rules::built_in().techs().len());
+    }
+
+    #[test]
+    fn rules_of_ones_own_are_read_from_their_files() {
+        let scratch = testing::Scratch::new();
+        let own = scratch.write(
+            "own.toml",
+            "[[tech]]\nname = \"Widget\"\ncategory = \"frontend\"\nsignals = [{ where = \"header\", name = \"x-widget\", weight = 0.9 }]\n",
+        );
+        let more = scratch.write(
+            "more.toml",
+            "[[tech]]\nname = \"Gadget\"\ncategory = \"backend\"\nimplies = [\"Widget\"]\n",
+        );
+
+        let rules = load_rules(&[own, more]).unwrap();
+
+        assert_eq!(rules.techs().len(), Rules::built_in().techs().len() + 2);
+        let file = saved(&scratch.0, "a.test", &[("x-widget", "1")]);
+        let reports = replay(&[file], &rules, 50).unwrap();
+        assert_eq!(technologies(&reports[0]), ["Widget"]);
+    }
+
+    #[test]
+    fn a_rules_file_that_is_wrong_is_a_usage_error_that_names_it() {
+        let scratch = testing::Scratch::new();
+        let missing = scratch.0.join("missing.toml");
+        let error = load_rules(std::slice::from_ref(&missing)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("cannot read rules file {}", missing.display())
+        );
+
+        let broken = scratch.write(
+            "broken.toml",
+            "[[tech]]\nname = \"Widget\"\ncategory = \"frontend\"\nsignals = [{ where = \"html\", pattern = 'a(', weight = 0.5 }]\n",
+        );
+        let error = format!(
+            "{:#}",
+            load_rules(std::slice::from_ref(&broken)).unwrap_err()
+        );
+        assert!(
+            error.starts_with(&format!(
+                "{}: technology \"Widget\": signal 1: `pattern` is not a regular expression",
+                broken.display()
+            )),
+            "{error}"
+        );
+    }
+}

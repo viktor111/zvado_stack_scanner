@@ -1,0 +1,388 @@
+# zss
+
+`zss` scans a website and reports the stack it appears to run on: frontend and
+backend frameworks, CMS, site generator, build tool, web server, hosting and
+CDN. Each finding comes with a confidence score, and with the evidence behind
+it when you ask.
+
+```
+$ zss jquery.com
+╭─ jquery.com ─────────────────────────────────────────────────────── 4 found ─╮
+│ Page      https://jquery.com/                                                │
+│           200 OK, 3 scripts read                                             │
+│ Frontend  jQuery 4.1.0   ████████████████████  99%                           │
+│ Backend   PHP 8.4.29     ████████████████████  99%                           │
+│ CMS       WordPress 7.1  ████████████████████  99%                           │
+│ CDN       Cloudflare     ████████████████████  99%                           │
+╰──────────────────────────────────────────────────────────────────────────────╯
+
+1 target scanned: 4 technologies found
+```
+
+Everything is inferred from outside, from what the server sends back. A result
+is an informed guess: a site can hide what it runs on, or claim to run on
+something else.
+
+## Install
+
+From a checkout:
+
+```
+cargo install --path .
+```
+
+The crate is called `zvado_stack_scanner`; the command it installs is `zss`.
+Building needs a C compiler, because the cryptography library (aws-lc) is
+compiled from source.
+
+## Usage
+
+```
+zss [OPTIONS] [TARGET]...
+```
+
+A target is a host, `host:port`, either of those with a path, or an `http` or
+`https` URL. A target without a scheme is scanned over HTTPS.
+
+```
+zss github.com example.com:8443/app http://intranet.corp
+zss nextjs.org --explain                   # show the evidence
+zss -f sites.txt -o table                  # targets from a file, one row per technology
+zss -f - < sites.txt                       # targets from stdin
+zss example.com -o json                    # for scripts
+zss example.com -m 0                       # include the unlikely guesses
+zss example.com --no-scripts               # one request: the page and nothing else
+zss localhost:3000                         # a site on your own machine
+zss staging.internal --insecure            # certificate cannot be verified
+zss example.com --rules my-rules.toml      # with rules of your own
+zss -f sites.txt --save-snapshots kept     # keep what the sites sent
+zss --replay kept                          # judge it again, without the network
+```
+
+A targets file has one target per line. Blank lines are ignored and `#` starts
+a comment.
+
+### Options
+
+| Option | Default | Meaning |
+|---|---|---|
+| `-f, --file <PATH>` | | Read more targets from a file; `-` reads stdin |
+| `-t, --timeout <SECONDS>` | 10 | Time allowed per attempt for a target: its redirects, its page and the page's scripts |
+| `-r, --retries <N>` | 1 | Extra attempts for a target that cannot be reached |
+| `-j, --concurrency <N>` | 16 | Targets scanned at the same time |
+| `-m, --min-confidence <PERCENT>` | 50 | Leave out technologies less likely than this |
+| `-e, --explain` | | List the evidence behind each technology |
+| `-k, --insecure` | | Scan sites whose certificate cannot be verified as well |
+| `--no-scripts` | | Read the page only, without fetching the scripts it loads |
+| `--allow-private` | | Let a public site lead the scan to private addresses (see [Private addresses](#private-addresses)) |
+| `-A, --user-agent <STRING>` | `zss/<version>` | What to send as the User-Agent header |
+| `--rules <PATH>` | | Read more rules from a TOML file (see [Rules](#rules)); may be given more than once |
+| `--save-snapshots <DIR>` | | Keep what each site sent in a file in this directory (see [Snapshots](#snapshots)) |
+| `--replay <PATH>...` | | Judge saved snapshots again in place of scanning: snapshot files, or directories of them |
+| `-o, --output <FORMAT>` | `card` | `card`, `table` or `json` |
+
+## What is looked at
+
+`zss` requests what a browser would: the target's page, following up to 10
+redirects, and then the scripts the page loads. It does not probe other paths,
+and it runs nothing it downloads. From the responses it reads:
+
+| Source | Examples |
+|---|---|
+| Response headers, of redirects too | `Server: nginx/1.25.3`, `X-Powered-By: Express`, `cf-ray` |
+| Names of cookies that were set | `PHPSESSID`, `.AspNetCore.Antiforgery.…`, `laravel_session` |
+| The page's HTML | `ng-version="17.3.1"`, `id="__NEXT_DATA__"`, `/wp-content/themes/` |
+| `<meta>` tags | `<meta name="generator" content="Hugo 0.121.1">` |
+| Addresses of scripts the page loads | `…/jquery-3.7.1.min.js`, `/build/assets/app-….js` |
+| The code of those scripts, and of scripts written into the page | `rendererPackageName:"react-dom"`, `/*! jQuery v3.7.1 \|`, `__vite__mapDeps` |
+| Issuer of the TLS certificate | certificates Amazon and Azure issue for their own services |
+
+At most the first 2 MiB of a page are read.
+
+### Scripts
+
+Most sites built with a JavaScript framework say so nowhere but in their
+JavaScript: the framework is bundled into files with names like
+`chunk-4f2a91.js`. So `zss` fetches the scripts a page names, in `<script src>`
+and in the `<link>` tags that ask the browser to load modules ahead of time, and
+looks in them for what survives bundling and minifying: licence comments, error
+messages, and the names a framework or build tool keeps.
+
+- At most 16 scripts are fetched per page, 6 at a time, the site's own before
+  those from other hosts. The card says when there were more: `16 of 42 scripts
+  read`.
+- At most 4 MiB of a script are read, and 16 MiB of all the scripts of a page.
+- Scripts share the page's `--timeout`. One that fails or comes late is left
+  out; it is not an error.
+- Scripts that the fetched scripts would load in turn are not followed.
+
+`--no-scripts` skips all this and makes one request per target.
+
+### Private addresses
+
+A redirect says where to go next, and a page names the scripts to fetch, so the
+site being scanned chooses where `zss` connects. A site on the public internet
+could point it at `localhost` or at a device on your network. Browsers refuse
+that, and so does `zss`: when the target is on a public address, a redirect to a
+private one stops the scan with an error, and scripts on private addresses are
+not fetched (a note says how many). Names are checked as they are resolved, so
+one that resolves to a private address is refused the same way.
+
+A target that is itself on a private address, such as `localhost:3000` or a
+host on your intranet, is your own choice, and is scanned in full.
+`--allow-private` lifts the restriction for public targets as well.
+
+When a proxy is configured through the environment (`HTTPS_PROXY` and the
+like), the proxy resolves the names, so only addresses written out as numbers
+can be checked.
+
+## Confidence
+
+Every rule carries a weight: how sure that observation alone makes the
+detection. `Server: nginx` is worth 99%; an empty `<div id="root">`, which
+React templates start from but others use too, is worth 35%.
+
+- Observations of **the same kind** do not add up. A CDN that names itself in
+  three headers has said one thing three times, so the strongest counts. The
+  same goes for a library that shows in its code in five ways.
+- Observations of **different kinds** corroborate each other: a cookie worth
+  60% and a meta tag worth 90% make 96%, the chance that at least one is right.
+- A technology **implies** others: Next.js means React, WordPress means PHP.
+  What is implied is at least as likely as what implies it.
+- A technology can **take over** evidence it explains better. ASP.NET Core
+  behind IIS sends headers that say only "ASP.NET"; when ASP.NET Core is the
+  likelier of the two, ASP.NET is not listed beside it.
+- Nothing reaches 100%.
+
+Technologies below `--min-confidence` are left out, and the card says how many
+were. `--explain` shows what each detection rests on:
+
+```
+$ zss jquery.com --explain
+╭─ jquery.com ─────────────────────────────────────────────────────── 4 found ─╮
+│ Page      https://jquery.com/                                                │
+│           200 OK, 3 scripts read                                             │
+│ Frontend  jQuery 4.1.0   ████████████████████  99%                           │
+│             script https://code.jquery.com/jquery-4.1.0.min.js               │
+│             code in jquery-4.1.0.min.js: jQuery v4.1.0 | (c)                 │
+│ Backend   PHP 8.4.29     ████████████████████  99%                           │
+│             header x-powered-by: PHP/8.4.29                                  │
+│             implied by WordPress                                             │
+│ CMS       WordPress 7.1  ████████████████████  99%                           │
+│             meta generator: WordPress 7.1                                    │
+│             header link: <https://jquery.com/wp-json/>; rel="https://api.w.… │
+│             html /wp-content/themes/                                         │
+│ CDN       Cloudflare     ████████████████████  99%                           │
+│             header cf-ray: a6e8ff9b8dc50706-HEL                              │
+│             header cf-cache-status: HIT                                      │
+│             header server: cloudflare                                        │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+## Rules
+
+What `zss` knows is written as data, in the TOML files of [`rules/`](rules),
+one file per category. They are built into the program. A technology looks
+like this:
+
+```toml
+[[tech]]
+name = "WordPress"
+category = "cms"
+implies = ["PHP"]
+signals = [
+  { where = "meta", name = "generator", pattern = '^WordPress(?: (?<version>\d+\.\d+(?:\.\d+)?(?:-[0-9a-z.-]+)?))?', weight = 0.99 },
+  { where = "html", pattern = '/wp-(?:content/(?:themes|plugins|uploads)|includes)/', weight = 0.9 },
+  { where = "header", name = "link", pattern = 'rel="https://api\.w\.org/"', weight = 0.95 },
+  { where = "header", name = "x-pingback", pattern = '/xmlrpc\.php$', weight = 0.8 },
+  { where = "cookie", pattern = '^wordpress_|^wp-settings-', weight = 0.95 },
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `name` | What the technology is called in the results |
+| `category` | `frontend`, `backend`, `cms`, `generator`, `build`, `server`, `hosting` or `cdn` |
+| `implies` | Technologies in use wherever this one is. Optional |
+| `excludes` | Technologies whose evidence this one explains better; each is dropped when this one is at least as likely. Optional |
+| `signals` | The observations that point to it. A technology without any can only be implied |
+
+Each signal says where to look, what for, and how much finding it is worth:
+
+| `where` | What `pattern` is matched against |
+|---|---|
+| `header` | The value of the response header called `name`, in the page's response or a redirect's |
+| `cookie` | The name of a cookie that was set |
+| `html` | The page's HTML, as text |
+| `meta` | The content of the `<meta>` tag called `name` |
+| `script` | The address of a script the page loads |
+| `code` | The code of a script the page loads, or of one written into the page |
+| `certificate-issuer` | The issuer of the server's certificate, as a distinguished name |
+
+- `pattern` is a [regular expression](https://docs.rs/regex/latest/regex/#syntax)
+  that has to match somewhere in the text. Case is ignored, except in `code`.
+  A `header` or `meta` signal may leave it out, and then matches when the
+  header or tag is there at all.
+- A group named `version` captures the version: `nginx/(?<version>[\d.]+)`.
+  No other group may capture, so the rest are written `(?:…)`.
+- `weight` is how sure the observation alone makes the detection, above 0 and
+  below 1. See [Confidence](#confidence) for how weights combine.
+- TOML's single-quoted strings take a pattern as it is, with no escaping. A
+  pattern with a `'` in it goes between `'''` and `'''`.
+
+What makes a signal a good one:
+
+- Signals of the same `where` are alternatives, and only the strongest that
+  matches counts. Put a fact under one `where`, not the same fact under two.
+- A weight is how often the observation is right. Text in a page's HTML is
+  also found on pages that only write about the technology, so it is worth
+  less than a header only the technology's server sends.
+- A pattern for `code` should look for what survives bundling and minifying:
+  text inside strings, property names, licence comments. Minifiers choose
+  their own quotes, so a string may sit between `"`, `'` or backticks.
+
+### Rules of your own
+
+`--rules my-rules.toml` reads more technologies from a file in the same form,
+on top of the built-in ones. They may imply and exclude built-in technologies.
+A technology with the name of a built-in one takes its place, signals and all,
+which is how a built-in rule is changed without rebuilding.
+
+The rules are checked before anything is scanned. A file that does not hold up
+is a usage error that says where:
+
+```
+$ zss example.com --rules my-rules.toml
+error: my-rules.toml: technology "Widget": signal 2: `weight` must be above 0 and below 1, and is 1.5
+```
+
+## Snapshots
+
+`zss` works in two steps that do not mix: it collects what a site sends, and
+then judges it by the rules. `--save-snapshots` keeps the first step in a file,
+and `--replay` runs the second step on such files, without any request being
+made.
+
+```
+zss -f sites.txt --save-snapshots kept     # scan, and keep what was seen
+zss --replay kept                          # every snapshot in the directory
+zss --replay kept/github.com.json -e       # one of them
+zss --replay kept --rules my-rules.toml    # how would these rules have done?
+```
+
+That makes it quick to work on a rule: save the sites it is about once, then
+replay them after each change. Replaying the 46 snapshots of a run takes well
+under a second. A directory of snapshots of sites whose stack you know also
+shows what a change to the rules breaks: compare `zss --replay kept -o json`
+before and after.
+
+- A snapshot is written for each target that was scanned, to
+  `<target>.json` in the directory, which is made if it is not there. Bytes
+  that are not a letter, a digit, `.`, `-` or `_` are written as `%XX`, so
+  `example.com:8443/app` goes to `example.com%3A8443%2Fapp.json`. Scanning a
+  target again replaces its file.
+- A snapshot holds everything the server sent: every response's headers,
+  **including the cookies it set**, the page, the scripts that were read, and
+  the certificate's details. Treat a snapshot of a private site like the site
+  itself.
+- Most snapshots are under a megabyte. A site with large scripts comes to
+  several, and the limits on what is read put the ceiling near 20 MiB.
+- The file is JSON and says which layout it is in (`"format": 1`). A snapshot
+  can be written by hand, or cut down to what a test needs.
+- `--replay` takes snapshot files and directories, and in a directory reads
+  the `.json` files. `--min-confidence`, `--explain`, `--output` and `--rules`
+  apply as they do to a scan; the options about requests have nothing to act
+  on.
+- A replayed report is the report the scan gave, as long as the rules are the
+  same: the certificate's `days_left`, for one, is as it was on the day of the
+  scan.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Every target was scanned |
+| 1 | At least one target could not be scanned |
+| 2 | Usage error, or the results or a snapshot could not be written |
+
+A page that answers with an error status, such as 403 or 404, counts as
+scanned. Its report carries a note, because what was examined is the error
+page, which may come from a firewall or CDN in front of the site.
+
+An unusable target on the command line is a usage error. An unusable line in a
+targets file becomes an `error` result, and the rest of the file is still
+scanned.
+
+With `--replay`, a file that is not a snapshot becomes an `error` result in the
+same way, and the others are still replayed. A path that cannot be read, or a
+directory with no snapshots in it, is a usage error.
+
+When a snapshot cannot be saved, the scan it belongs to still counts: its
+report carries a note with the reason, the results are printed, and `zss` then
+exits with 2.
+
+## Output formats
+
+- **`card`** (default): one bordered card per target, sized to the terminal
+  (40 to 80 columns). Colour is used only when writing to a terminal and is
+  turned off by setting `NO_COLOR`.
+- **`table`**: one row per technology, plus a row for each note, for each
+  target with nothing recognised, and for each target that could not be
+  scanned.
+- **`json`**: an array with one object per target, holding everything the scan
+  found: the addresses requested and reached, the status, how many scripts the
+  page lists and how many were read, every technology with its evidence, and
+  the certificate.
+
+Cards and tables replace control characters and text-direction marks in
+anything the server sent with `�`, so a site cannot write escape sequences to
+your terminal or forge extra rows. JSON keeps the original text, escaped as
+JSON requires.
+
+## Limitations
+
+- Only what is visible in one page load is seen. A backend that sets no
+  telling header or cookie is not found, which is common behind a CDN.
+- Scripts are read, not run. What a page loads only once its code runs (most of
+  a large application, and everything on a page that starts from a loader
+  script) is not seen, nor is anything past the first 16 scripts.
+- A library found in a script says the page loads it, not how much of the site
+  is built with it. A feedback widget made with React shows as React;
+  `--explain` names the file it was found in.
+- Code is recognised for React, Vue.js, Angular, AngularJS, Svelte, jQuery and
+  Alpine.js, and for the build tools webpack, Vite, Turbopack, Parcel and
+  Rspack. Other libraries are found only by what the page or the server says.
+- Rspack imitates webpack's output, so many sites built with it show as
+  webpack.
+- A version read from code is the version of that library. From a licence
+  comment it is exact; Svelte gives only its major version.
+- Text is matched wherever it appears, so a page that merely writes about a
+  technology can look like one that uses it. The weights allow for this.
+- Some sites answer anything that is not a browser with an error page or a
+  challenge. The card shows the status; `--user-agent` sends a different
+  identity.
+- Certificates are checked against the system's trust store.
+- About 70 technologies are known.
+
+## Development
+
+```
+cargo test
+cargo clippy --all-targets
+```
+
+The tests start local web servers and need no network access.
+
+The built-in rules are the files in [`rules/`](rules). They are compiled into
+the binary, so a change to them takes a rebuild, and `cargo test` checks that
+they still hold up. To try a change first, pass the edited file with `--rules`
+and replay some snapshots.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.

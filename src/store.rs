@@ -1,0 +1,546 @@
+//! Keeping snapshots in files, so that a visit can be judged again later
+//! without being made again: after the rules have changed, or to see how
+//! they do on a set of sites that is known.
+//!
+//! A snapshot file is JSON and holds everything the server sent, including
+//! the cookies it set.
+
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
+use ::time::OffsetDateTime;
+use ::time::format_description::well_known::Rfc3339;
+use serde::{Deserialize, Serialize};
+
+use crate::snapshot::Snapshot;
+use crate::target::Target;
+
+/// How the files are laid out. Raised when a change would make a newer file
+/// mean something else to an older zss.
+const FORMAT: u32 = 1;
+
+/// Largest file read as a snapshot, in bytes. What zss writes stays well
+/// below this: a page of 2 MiB and scripts of 16 MiB, as JSON.
+const MAX_FILE: u64 = 64 * 1024 * 1024;
+
+/// Longest name given to a file, in bytes, without its extension. File
+/// systems allow 255 with it.
+const MAX_NAME: usize = 200;
+
+/// A snapshot file, as written.
+#[derive(Serialize)]
+struct Written<'a> {
+    format: u32,
+    /// The version of zss that made the visit.
+    zss: &'a str,
+    /// When the visit was made, as RFC 3339.
+    taken: String,
+    /// The address that was asked for.
+    url: &'a str,
+    snapshot: &'a Snapshot,
+}
+
+/// A snapshot file, as read.
+#[derive(Deserialize)]
+struct Kept {
+    url: String,
+    snapshot: Snapshot,
+}
+
+/// The part of a snapshot file that says how to read the rest.
+#[derive(Deserialize)]
+struct Heading {
+    format: u32,
+}
+
+/// A directory that snapshots are written to.
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    /// Makes `dir` if it is not there yet.
+    pub fn open(dir: &Path) -> io::Result<Store> {
+        fs::create_dir_all(dir)?;
+        Ok(Store {
+            dir: dir.to_path_buf(),
+        })
+    }
+
+    /// Writes what the visit to `target` showed to the target's file, in
+    /// place of what an earlier visit left there. Returns the file.
+    pub fn save(&self, target: &Target, snapshot: &Snapshot) -> io::Result<PathBuf> {
+        let taken = OffsetDateTime::now_utc()
+            .replace_nanosecond(0)
+            .ok()
+            .and_then(|now| now.format(&Rfc3339).ok())
+            .unwrap_or_default();
+        let written = Written {
+            format: FORMAT,
+            zss: env!("CARGO_PKG_VERSION"),
+            taken,
+            url: target.url.as_str(),
+            snapshot,
+        };
+        let mut json = serde_json::to_vec_pretty(&written).map_err(io::Error::other)?;
+        json.push(b'\n');
+
+        let name = file_name(target);
+        let path = self.dir.join(format!("{name}.json"));
+        // Written under another name first, so that a run that is cut short
+        // leaves the earlier file or none, and never half of one.
+        let unfinished = self.dir.join(format!("{name}.json.part"));
+        fs::write(&unfinished, json)
+            .and_then(|()| fs::rename(&unfinished, &path))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&unfinished);
+            })?;
+        Ok(path)
+    }
+}
+
+/// The name of the file a target's snapshot goes to, without the extension:
+/// the target as it is written, with `%XX` for every byte that is not a
+/// letter, a digit, a dot, a hyphen or an underscore. Different targets get
+/// different names, and no name leads out of the directory.
+fn file_name(target: &Target) -> String {
+    let written = target.to_string();
+    let mut name = String::with_capacity(written.len());
+    for (index, byte) in written.bytes().enumerate() {
+        let plain = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_')
+            // A leading dot would hide the file, or name the directory.
+            || (byte == b'.' && index > 0);
+        if plain {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if name.len() <= MAX_NAME {
+        return name;
+    }
+    // Too long for a file name: the start of it, and a number that stands
+    // for the whole, after a mark that no shorter name has in it.
+    let digest = written
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+    let mut cut = MAX_NAME - 20;
+    // Not in the middle of a `%XX`.
+    while name.as_bytes()[cut - 1] == b'%' || name.as_bytes()[cut - 2] == b'%' {
+        cut -= 1;
+    }
+    format!("{}~{digest:016x}", &name[..cut])
+}
+
+/// The snapshot files that `path` stands for: itself, or when it is a
+/// directory, the `.json` files in it, in the order of their names.
+pub fn files(path: &Path) -> io::Result<Vec<PathBuf>> {
+    if !fs::metadata(path)?.is_dir() {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(path)? {
+        let file = entry?.path();
+        let is_json = file
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+        // Followed if it is a link, so that a set can be put together from
+        // snapshots kept elsewhere.
+        if is_json && fs::metadata(&file).is_ok_and(|metadata| metadata.is_file()) {
+            files.push(file);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Reads the snapshot in `path`, with the target whose visit it records.
+/// The file may have been written by anyone, so what cannot be a snapshot is
+/// refused, with the reason.
+pub fn load(path: &Path) -> Result<(Target, Snapshot), String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_FILE + 1).read_to_end(&mut bytes))
+        .map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(format!(
+            "larger than {} MiB, which no snapshot is",
+            MAX_FILE / (1024 * 1024)
+        ));
+    }
+
+    let heading: Heading =
+        serde_json::from_slice(&bytes).map_err(|error| format!("not a snapshot: {error}"))?;
+    if heading.format != FORMAT {
+        return Err(format!(
+            "written in format {}, and this zss reads format {FORMAT}",
+            heading.format
+        ));
+    }
+    let kept: Kept =
+        serde_json::from_slice(&bytes).map_err(|error| format!("not a snapshot: {error}"))?;
+
+    let target = Target::parse(&kept.url)
+        .map_err(|reason| format!("not a snapshot: its address cannot be scanned: {reason}"))?;
+    let mut snapshot = kept.snapshot;
+    if snapshot.hops.is_empty() {
+        return Err("not a snapshot: it records no response".to_string());
+    }
+    // The rules look headers up by their names in lower case, which is how
+    // zss writes them. A file put together by hand may not.
+    for hop in &mut snapshot.hops {
+        for (name, _) in &mut hop.headers {
+            name.make_ascii_lowercase();
+        }
+    }
+    Ok((target, snapshot))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::ScriptCount;
+    use crate::testing::{Scratch, certificate, page, script, snapshot};
+
+    fn target(input: &str) -> Target {
+        Target::parse(input).unwrap()
+    }
+
+    fn name(input: &str) -> String {
+        file_name(&target(input))
+    }
+
+    /// A snapshot with something in every part of it.
+    fn full() -> Snapshot {
+        let mut visit = snapshot(
+            &[
+                ("server", "nginx/1.25.3"),
+                ("set-cookie", "PHPSESSID=abc; path=/"),
+            ],
+            &page(
+                r#"<script src="/app.js"></script>"#,
+                "<p>caf\u{e9} \u{1b}[31m \u{0} \"quoted\" \\ </p>",
+            ),
+        );
+        visit.hops.insert(
+            0,
+            crate::snapshot::Hop {
+                url: "http://site.test/".into(),
+                status: 301,
+                headers: vec![("location".into(), "https://site.test/".into())],
+                address: None,
+            },
+        );
+        visit.incomplete = Some("only the first 2 MiB of the page were examined".into());
+        visit.certificate = Some(certificate("C=US, O=Example CA"));
+        visit.scripts = vec![script("https://site.test/app.js", "var a = '\u{2028}';")];
+        visit.script_count = Some(ScriptCount {
+            listed: 3,
+            refused: 1,
+        });
+        visit
+    }
+
+    #[test]
+    fn a_snapshot_comes_back_as_it_was_saved() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let visit = full();
+
+        let path = store.save(&target("site.test/shop?x=1"), &visit).unwrap();
+        let (read_target, read) = load(&path).unwrap();
+
+        assert_eq!(read, visit);
+        assert_eq!(read_target, target("site.test/shop?x=1"));
+        assert_eq!(read_target.to_string(), "site.test/shop?x=1");
+    }
+
+    #[test]
+    fn a_snapshot_file_says_what_it_is() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+
+        let path = store.save(&target("site.test"), &full()).unwrap();
+
+        assert_eq!(path, scratch.0.join("site.test.json"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("}\n"));
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["format"], 1);
+        assert_eq!(json["zss"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(json["url"], "https://site.test/");
+        let taken = json["taken"].as_str().unwrap();
+        assert!(
+            taken.len() == 20 && taken.ends_with('Z') && taken.starts_with("20"),
+            "{taken}"
+        );
+        assert_eq!(json["snapshot"]["hops"][1]["status"], 200);
+        assert_eq!(
+            json["snapshot"]["hops"][1]["headers"][0],
+            serde_json::json!(["server", "nginx/1.25.3"])
+        );
+        assert_eq!(
+            json["snapshot"]["scripts"][0]["url"],
+            "https://site.test/app.js"
+        );
+        assert_eq!(json["snapshot"]["script_count"]["listed"], 3);
+    }
+
+    #[test]
+    fn the_directory_is_made_when_it_is_not_there() {
+        let scratch = Scratch::new();
+        let dir = scratch.0.join("kept").join("today");
+
+        let store = Store::open(&dir).unwrap();
+        store.save(&target("site.test"), &full()).unwrap();
+
+        assert!(dir.join("site.test.json").is_file());
+    }
+
+    #[test]
+    fn a_later_visit_replaces_the_file_of_an_earlier_one() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+
+        store.save(&target("site.test"), &full()).unwrap();
+        let later = snapshot(&[("server", "caddy")], "<p>new</p>");
+        let path = store.save(&target("site.test"), &later).unwrap();
+
+        assert_eq!(load(&path).unwrap().1, later);
+        // Nothing else is left behind.
+        assert_eq!(files(&scratch.0).unwrap(), [path]);
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_written_is_an_error() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        fs::remove_dir_all(&scratch.0).unwrap();
+
+        assert!(store.save(&target("site.test"), &full()).is_err());
+
+        // A directory cannot be made where a file is.
+        let other = Scratch::new();
+        let file = other.write("taken", "");
+        assert!(Store::open(&file).is_err());
+    }
+
+    #[test]
+    fn a_file_is_named_after_its_target() {
+        assert_eq!(name("github.com"), "github.com");
+        assert_eq!(name("https://GitHub.com/"), "github.com");
+        assert_eq!(name("example.com:8443/app"), "example.com%3A8443%2Fapp");
+        assert_eq!(name("http://intranet.corp"), "http%3A%2F%2Fintranet.corp");
+        assert_eq!(name("localhost:3000"), "localhost%3A3000");
+        assert_eq!(name("[::1]:8080"), "%5B%3A%3A1%5D%3A8080");
+        assert_eq!(
+            name("site.test/a_b-c.html?q=1&r=%20"),
+            "site.test%2Fa_b-c.html%3Fq%3D1%26r%3D%2520"
+        );
+    }
+
+    #[test]
+    fn no_target_names_a_file_outside_the_directory() {
+        for input in [
+            "site.test/../../etc/passwd",
+            "site.test/..%2F..%2Fx",
+            "site.test/a\\..\\b",
+            "site.test//",
+            "site.test/~/.ssh",
+            "site.test/caf\u{e9}",
+        ] {
+            let name = name(input);
+            assert!(
+                name.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"%._-".contains(&b)),
+                "{input}: {name}"
+            );
+            // Without a separator in it, a name is one file in the
+            // directory, unless it is the directory or its parent.
+            assert!(!name.starts_with('.'), "{input}: {name}");
+        }
+    }
+
+    #[test]
+    fn targets_that_differ_get_files_that_differ() {
+        let inputs = [
+            "site.test/a?b",
+            "site.test/a_b",
+            "site.test/a%3Fb",
+            "site.test/a/b",
+            "site.test/a%2Fb",
+            "http://site.test/a?b",
+            "site.test:8443/a?b",
+        ];
+        let names: std::collections::HashSet<String> = inputs.iter().map(|i| name(i)).collect();
+        assert_eq!(names.len(), inputs.len(), "{names:?}");
+    }
+
+    #[test]
+    fn a_long_target_gets_a_name_that_fits() {
+        let long = format!("site.test/{}", "a/".repeat(400));
+        let other = format!("site.test/{}b", "a/".repeat(400));
+
+        let (first, second) = (name(&long), name(&other));
+
+        assert!(
+            first.len() <= MAX_NAME && second.len() <= MAX_NAME,
+            "{}",
+            first.len()
+        );
+        assert!(first.starts_with("site.test%2Fa%2Fa%2F"));
+        // What tells them apart is past the cut.
+        assert_ne!(first, second);
+        // The cut does not leave half of an escape.
+        let start = first.rsplit_once('~').unwrap().0;
+        assert!(
+            !start.ends_with('%') && !start[..start.len() - 1].ends_with('%'),
+            "{start}"
+        );
+        assert_eq!(name(&long), first);
+    }
+
+    #[test]
+    fn a_directory_stands_for_the_snapshots_in_it() {
+        let scratch = Scratch::new();
+        let b = scratch.write("b.json", "{}");
+        let a = scratch.write("a.json", "{}");
+        let upper = scratch.write("C.JSON", "{}");
+        scratch.write("notes.txt", "not one");
+        scratch.write("d.json.part", "unfinished");
+        fs::create_dir(scratch.0.join("more.json")).unwrap();
+
+        assert_eq!(files(&scratch.0).unwrap(), [upper, a.clone(), b]);
+        // A file stands for itself, whatever it is called.
+        assert_eq!(files(&a).unwrap(), [a]);
+        let odd = scratch.write("notes.txt", "");
+        assert_eq!(files(&odd).unwrap(), [odd]);
+        assert!(files(&scratch.0.join("missing")).is_err());
+    }
+
+    /// Why `content` is not read as a snapshot.
+    fn refused(content: &str) -> String {
+        let scratch = Scratch::new();
+        load(&scratch.write("x.json", content)).unwrap_err()
+    }
+
+    fn saved_with(change: impl Fn(&mut serde_json::Value)) -> String {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let path = store.save(&target("site.test"), &full()).unwrap();
+        let mut json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        change(&mut json);
+        json.to_string()
+    }
+
+    #[test]
+    fn what_is_not_a_snapshot_is_refused_with_the_reason() {
+        assert!(refused("").starts_with("not a snapshot: EOF"));
+        assert!(refused("<html>").starts_with("not a snapshot: expected value"));
+        assert!(
+            refused("[]").starts_with("not a snapshot: invalid length 0"),
+            "{}",
+            refused("[]")
+        );
+        assert!(refused("{}").starts_with("not a snapshot: missing field `format`"));
+        assert!(
+            refused(r#"{"format": 1}"#).starts_with("not a snapshot: missing field `url`"),
+            "{}",
+            refused(r#"{"format": 1}"#)
+        );
+
+        let no_hops = saved_with(|json| json["snapshot"]["hops"] = serde_json::json!([]));
+        assert_eq!(refused(&no_hops), "not a snapshot: it records no response");
+
+        let no_body = saved_with(|json| {
+            json["snapshot"].as_object_mut().unwrap().remove("body");
+        });
+        assert!(refused(&no_body).starts_with("not a snapshot: missing field `body`"));
+
+        let bad_status = saved_with(|json| json["snapshot"]["hops"][0]["status"] = 70000.into());
+        assert!(refused(&bad_status).starts_with("not a snapshot: invalid value"));
+
+        for url in [
+            "ftp://site.test/",
+            "not a url",
+            "https://user:pw@site.test/",
+        ] {
+            let bad_url = saved_with(|json| json["url"] = url.into());
+            assert!(
+                refused(&bad_url).starts_with("not a snapshot: its address cannot be scanned: "),
+                "{url}: {}",
+                refused(&bad_url)
+            );
+        }
+    }
+
+    #[test]
+    fn a_snapshot_in_a_format_from_the_future_is_refused_as_that() {
+        let newer = saved_with(|json| {
+            json["format"] = 2.into();
+            json["snapshot"] = "laid out differently".into();
+        });
+        assert_eq!(
+            refused(&newer),
+            "written in format 2, and this zss reads format 1"
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_missing_or_too_large_is_refused() {
+        let scratch = Scratch::new();
+        let missing = load(&scratch.0.join("missing.json")).unwrap_err();
+        assert!(
+            missing.contains("No such file") || missing.contains("cannot find"),
+            "{missing}"
+        );
+
+        let path = scratch.0.join("huge.json");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_FILE + 1).unwrap();
+        assert_eq!(
+            load(&path).unwrap_err(),
+            "larger than 64 MiB, which no snapshot is"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_written_by_hand_is_read_like_one_that_was_saved() {
+        let by_hand = r#"{
+            "format": 1,
+            "url": "https://site.test/",
+            "note": "fields zss does not know are left alone",
+            "snapshot": {
+                "hops": [{
+                    "url": "https://site.test/",
+                    "status": 200,
+                    "headers": [["Server", "nginx"], ["X-Powered-By", "Express"]],
+                    "address": null
+                }],
+                "body": "<html></html>",
+                "incomplete": null,
+                "certificate": null,
+                "scripts": [],
+                "script_count": null
+            }
+        }"#;
+        let scratch = Scratch::new();
+
+        let (read_target, read) = load(&scratch.write("hand.json", by_hand)).unwrap();
+
+        assert_eq!(read_target.to_string(), "site.test");
+        assert_eq!(
+            read.page().headers,
+            [
+                ("server".to_string(), "nginx".to_string()),
+                ("x-powered-by".to_string(), "Express".to_string())
+            ]
+        );
+    }
+}

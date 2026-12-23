@@ -1,0 +1,170 @@
+# Frameworks and libraries that run in the browser.
+# The form of a rule is described under "Rules" in the README.
+
+[[tech]]
+name = "React"
+category = "frontend"
+signals = [
+  { where = "html", pattern = '\sdata-reactroot[=\s>]', weight = 0.9 },
+  { where = "html", pattern = '\sdata-react-helmet="', weight = 0.9 },
+  # Suspense boundaries in server-rendered React 18 and later.
+  { where = "html", pattern = '<!--\$-->', weight = 0.6 },
+  # The default mount point of Create React App and Vite templates,
+  # which other libraries' templates use too.
+  { where = "html", pattern = '<div id="root">\s*</div>', weight = 0.35 },
+  { where = "script", pattern = '/react(?:-dom)?[@/](?<version>\d+\.\d+\.\d+)/', weight = 0.9 },
+  { where = "script", pattern = '(?:^|/)react(?:-dom)?(?:[.-](?:production|development))?(?:\.min)?\.js', weight = 0.9 },
+  # What react-dom tells the developer tools about itself.
+  { where = "code", pattern = '''\bversion:\s*["'`](?<version>\d+\.\d+\.\d+)[^"'`]{0,40}["'`],\s*rendererPackageName:\s*["'`]react-dom["'`]''', weight = 0.95 },
+  { where = "code", pattern = '''rendererPackageName:\s*["'`]react-dom["'`]''', weight = 0.95 },
+  { where = "code", pattern = 'Minified React error #', weight = 0.95 },
+  # Any renderer built on React's reconciler says this.
+  { where = "code", pattern = '''\breconcilerVersion:\s*["'`](?<version>\d+\.\d+\.\d+)''', weight = 0.9 },
+  { where = "code", pattern = '@license React v(?<version>\d+\.\d+\.\d+)', weight = 0.9 },
+  { where = "code", pattern = '__REACT_DEVTOOLS_GLOBAL_HOOK__', weight = 0.8 },
+]
+
+[[tech]]
+name = "Next.js"
+category = "frontend"
+implies = ["React"]
+signals = [
+  { where = "html", pattern = 'id="__NEXT_DATA__"', weight = 0.95 },
+  { where = "html", pattern = 'self\.__next_f\.push', weight = 0.95 },
+  { where = "html", pattern = '/_next/static/', weight = 0.9 },
+  { where = "header", name = "x-powered-by", pattern = '^Next\.js', weight = 0.95 },
+  { where = "header", name = "x-nextjs-cache", weight = 0.95 },
+  { where = "header", name = "x-nextjs-prerender", weight = 0.95 },
+]
+
+[[tech]]
+name = "Angular"
+category = "frontend"
+signals = [
+  { where = "html", pattern = '\sng-version="(?<version>\d+\.\d+\.\d+)"', weight = 0.95 },
+  # The root component's default name. Pages rendered in the
+  # browser carry no other mark in their HTML.
+  { where = "html", pattern = '<app-root[\s>]', weight = 0.6 },
+  # The attribute Angular puts on the root element, with the
+  # version beside it in builds that inline it.
+  { where = "code", pattern = '''["'`]ng-version["'`],\s*["'`](?<version>\d+\.\d+\.\d+)''', weight = 0.95 },
+  { where = "code", pattern = '''["'`]ng-version["'`]''', weight = 0.9 },
+  # The fields its compiler adds to components and services.
+  { where = "code", pattern = '\bɵ(?:cmp|fac|prov|mod|inj|dir|pipe)\b', weight = 0.95 },
+]
+
+[[tech]]
+name = "AngularJS"
+category = "frontend"
+signals = [
+  { where = "html", pattern = '<[^<>]+\s(?:data-)?ng-app[=\s>]', weight = 0.8 },
+  { where = "script", pattern = '/angular(?:\.js|js)?[@/](?<version>1\.\d+\.\d+)/', weight = 0.9 },
+  { where = "script", pattern = '(?:^|/)angular(?:\.min)?\.js', weight = 0.85 },
+  { where = "code", pattern = '\bAngularJS v(?<version>1\.\d+\.\d+)', weight = 0.95 },
+]
+
+[[tech]]
+name = "Vue.js"
+category = "frontend"
+signals = [
+  # The attribute scoped styles add to every element of a component.
+  { where = "html", pattern = '\sdata-v-[0-9a-f]{8}[=\s>/]', weight = 0.8 },
+  # Vue 2's mark of a server-rendered page, which Inertia puts on
+  # pages rendered with React or Svelte as well.
+  { where = "html", pattern = '\sdata-server-rendered="true"', weight = 0.4 },
+  { where = "script", pattern = '/vue[@/](?<version>\d+\.\d+\.\d+)/', weight = 0.9 },
+  { where = "script", pattern = '(?:^|/)vue(?:\.(?:runtime|global|esm-browser))*(?:\.prod)?(?:\.min)?\.js', weight = 0.9 },
+  # Licence comments of Vue 2, of Vue 3's own builds, and of the
+  # packages a bundler puts together. Not of all its packages:
+  # Alpine.js is built on Vue's reactivity without being Vue.
+  { where = "code", pattern = '\bVue\.js v(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
+  { where = "code", pattern = '\*\s*vue v(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
+  { where = "code", pattern = '@vue/(?:runtime-core|runtime-dom) v(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
+  # Names Vue 3 keeps in a build, then one of Vue 2's settings.
+  { where = "code", pattern = '\b__v_isVNode\b', weight = 0.95 },
+  { where = "code", pattern = '\b__vccOpts\b', weight = 0.9 },
+  { where = "code", pattern = '\bproductionTip\b', weight = 0.9 },
+]
+
+[[tech]]
+name = "Nuxt"
+category = "frontend"
+implies = ["Vue.js"]
+signals = [
+  { where = "html", pattern = 'window\.__NUXT__', weight = 0.95 },
+  { where = "html", pattern = 'id="__NUXT_DATA__"', weight = 0.95 },
+  { where = "html", pattern = 'id="__nuxt"', weight = 0.9 },
+  { where = "html", pattern = '/_nuxt/', weight = 0.9 },
+]
+
+[[tech]]
+name = "Svelte"
+category = "frontend"
+signals = [
+  { where = "html", pattern = 'class="[^"]*\bsvelte-[0-9a-z]{5,8}\b', weight = 0.85 },
+  # Svelte 4 and later note their major version on the window.
+  { where = "code", pattern = '''\b__svelte\b[^;]{0,80}\.add\(\s*["'`](?<version>\d+)["'`]''', weight = 0.95 },
+  { where = "code", pattern = '\bwindow\.__svelte\b', weight = 0.9 },
+  # What every compiled component of Svelte 3 and 4 touches.
+  { where = "code", pattern = '\$\$\.fragment\b', weight = 0.8 },
+]
+
+[[tech]]
+name = "SvelteKit"
+category = "frontend"
+implies = ["Svelte"]
+signals = [
+  { where = "html", pattern = '\sdata-sveltekit-', weight = 0.95 },
+  { where = "html", pattern = '__sveltekit_', weight = 0.95 },
+  { where = "html", pattern = '/_app/immutable/', weight = 0.9 },
+]
+
+[[tech]]
+name = "Remix"
+category = "frontend"
+implies = ["React"]
+signals = [
+  { where = "html", pattern = 'window\.__remixContext', weight = 0.95 },
+]
+
+[[tech]]
+name = "Blazor"
+category = "frontend"
+signals = [
+  { where = "html", pattern = '_framework/blazor\.(?:webassembly|server|web)\.js', weight = 0.95 },
+]
+
+[[tech]]
+name = "jQuery"
+category = "frontend"
+signals = [
+  { where = "script", pattern = '(?:^|/)jquery[.-](?<version>\d+\.\d+(?:\.\d+)?)(?:\.slim)?(?:\.min)?\.js', weight = 0.95 },
+  { where = "script", pattern = '/jquery[@/](?<version>\d+\.\d+\.\d+)/', weight = 0.95 },
+  { where = "script", pattern = '(?:^|/)jquery(?:\.slim)?(?:\.min)?\.js\?ver=(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
+  { where = "script", pattern = '(?:^|/)jquery(?:\.slim)?(?:\.min)?\.js', weight = 0.9 },
+  { where = "code", pattern = '\bjQuery v(?<version>\d+\.\d+\.\d+)(?: -[^|]{0,400})? \| \(c\)', weight = 0.95 },
+  { where = "code", pattern = '\.fn=[\w$]+\.prototype=\{jquery:', weight = 0.95 },
+]
+
+[[tech]]
+name = "htmx"
+category = "frontend"
+signals = [
+  { where = "script", pattern = '/htmx\.org@(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
+  { where = "script", pattern = '(?:^|/)htmx(?:\.min)?\.js', weight = 0.9 },
+  { where = "html", pattern = '\shx-(?:get|post|boost|target|swap|trigger)=', weight = 0.8 },
+]
+
+[[tech]]
+name = "Alpine.js"
+category = "frontend"
+signals = [
+  { where = "script", pattern = '/alpinejs@(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
+  { where = "script", pattern = '(?:^|/)alpine(?:js)?(?:\.min)?\.js', weight = 0.85 },
+  { where = "html", pattern = '<[^<>]+\sx-data[=\s>]', weight = 0.6 },
+  # The object it exports, with the version among its fields.
+  { where = "code", pattern = '''\bversion:\s*["'`](?<version>\d+\.\d+\.\d+)["'`],\s*flushAndStopDeferringMutation''', weight = 0.95 },
+  # Where it keeps a component's data, and what it announces.
+  { where = "code", pattern = '\b_x_dataStack\b', weight = 0.95 },
+  { where = "code", pattern = '\balpine:initializ(?:ing|ed)\b', weight = 0.95 },
+]

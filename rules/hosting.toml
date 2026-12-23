@@ -1,0 +1,87 @@
+# Hosting platforms and clouds.
+# The form of a rule is described under "Rules" in the README.
+
+[[tech]]
+name = "Vercel"
+category = "hosting"
+signals = [
+  { where = "header", name = "x-vercel-id", weight = 0.99 },
+  { where = "header", name = "x-vercel-cache", weight = 0.99 },
+  { where = "header", name = "server", pattern = '^Vercel$', weight = 0.99 },
+]
+
+[[tech]]
+name = "Netlify"
+category = "hosting"
+signals = [
+  { where = "header", name = "x-nf-request-id", weight = 0.99 },
+  { where = "header", name = "server", pattern = '^Netlify', weight = 0.99 },
+]
+
+[[tech]]
+name = "GitHub Pages"
+category = "hosting"
+signals = [
+  # In this spelling. github.com itself answers as "github.com".
+  { where = "header", name = "server", pattern = '(?-i)^GitHub\.com$', weight = 0.95 },
+]
+
+[[tech]]
+name = "Azure"
+category = "hosting"
+signals = [
+  { where = "header", name = "x-azure-ref", weight = 0.95 },
+  { where = "header", name = "x-msedge-ref", weight = 0.8 },
+  { where = "cookie", pattern = '^ARRAffinity(?:SameSite)?$', weight = 0.95 },
+  { where = "certificate-issuer", pattern = '\bMicrosoft Azure\b', weight = 0.85 },
+]
+
+[[tech]]
+name = "AWS"
+category = "hosting"
+signals = [
+  { where = "header", name = "server", pattern = '^AmazonS3$|^awselb/', weight = 0.99 },
+  { where = "header", name = "x-amz-apigw-id", weight = 0.95 },
+  { where = "header", name = "x-amz-request-id", weight = 0.9 },
+  { where = "header", name = "x-amzn-requestid", weight = 0.9 },
+  { where = "header", name = "x-amzn-trace-id", weight = 0.9 },
+  { where = "cookie", pattern = '^AWSALB(?:TG)?(?:CORS)?$|^AWSELB$', weight = 0.95 },
+  # Amazon issues these for use on its own services, with few
+  # exceptions.
+  { where = "certificate-issuer", pattern = '\bO=Amazon\b', weight = 0.8 },
+]
+
+[[tech]]
+name = "Google Cloud"
+category = "hosting"
+signals = [
+  { where = "header", name = "server", pattern = '^Google Frontend$', weight = 0.9 },
+  { where = "header", name = "x-cloud-trace-context", weight = 0.9 },
+  { where = "header", name = "via", pattern = '^1\.1 google$', weight = 0.9 },
+]
+
+[[tech]]
+name = "Heroku"
+category = "hosting"
+signals = [
+  { where = "header", name = "via", pattern = '\bvegur\b|\bheroku-router\b', weight = 0.95 },
+  { where = "header", name = "report-to", pattern = 'heroku-nel', weight = 0.95 },
+  { where = "header", name = "nel", pattern = 'heroku-nel', weight = 0.95 },
+]
+
+[[tech]]
+name = "Fly.io"
+category = "hosting"
+signals = [
+  { where = "header", name = "fly-request-id", weight = 0.99 },
+  { where = "header", name = "server", pattern = '^Fly/', weight = 0.99 },
+  { where = "header", name = "via", pattern = '\bfly\.io\b', weight = 0.95 },
+]
+
+[[tech]]
+name = "Render"
+category = "hosting"
+signals = [
+  { where = "header", name = "x-render-origin-server", weight = 0.99 },
+  { where = "header", name = "rndr-id", weight = 0.99 },
+]

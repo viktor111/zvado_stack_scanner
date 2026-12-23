@@ -1,0 +1,76 @@
+# Content management systems and site builders.
+# The form of a rule is described under "Rules" in the README.
+
+[[tech]]
+name = "WordPress"
+category = "cms"
+implies = ["PHP"]
+signals = [
+  { where = "meta", name = "generator", pattern = '^WordPress(?: (?<version>\d+\.\d+(?:\.\d+)?(?:-[0-9a-z.-]+)?))?', weight = 0.99 },
+  { where = "html", pattern = '/wp-(?:content/(?:themes|plugins|uploads)|includes)/', weight = 0.9 },
+  { where = "header", name = "link", pattern = 'rel="https://api\.w\.org/"', weight = 0.95 },
+  { where = "header", name = "x-pingback", pattern = '/xmlrpc\.php$', weight = 0.8 },
+  { where = "cookie", pattern = '^wordpress_|^wp-settings-', weight = 0.95 },
+]
+
+[[tech]]
+name = "Drupal"
+category = "cms"
+implies = ["PHP"]
+signals = [
+  { where = "header", name = "x-generator", pattern = '^Drupal(?: (?<version>\d+))?', weight = 0.99 },
+  { where = "header", name = "x-drupal-cache", weight = 0.99 },
+  { where = "header", name = "x-drupal-dynamic-cache", weight = 0.99 },
+  { where = "meta", name = "generator", pattern = '^Drupal(?: (?<version>\d+))?', weight = 0.99 },
+  { where = "html", pattern = '\sdata-drupal-', weight = 0.9 },
+  { where = "html", pattern = '/sites/(?:default|all)/(?:files|themes|modules)/', weight = 0.8 },
+]
+
+[[tech]]
+name = "Joomla"
+category = "cms"
+implies = ["PHP"]
+signals = [
+  { where = "meta", name = "generator", pattern = '^Joomla!', weight = 0.99 },
+]
+
+[[tech]]
+name = "Ghost"
+category = "cms"
+signals = [
+  { where = "meta", name = "generator", pattern = '^Ghost(?: (?<version>\d+\.\d+))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "Shopify"
+category = "cms"
+signals = [
+  { where = "header", name = "x-shopid", weight = 0.99 },
+  { where = "header", name = "x-shopify-stage", weight = 0.99 },
+  { where = "header", name = "powered-by", pattern = '^Shopify', weight = 0.99 },
+  { where = "html", pattern = 'cdn\.shopify\.com', weight = 0.8 },
+]
+
+[[tech]]
+name = "Wix"
+category = "cms"
+signals = [
+  { where = "header", name = "x-wix-request-id", weight = 0.99 },
+  { where = "meta", name = "generator", pattern = '^Wix\.com Website Builder', weight = 0.99 },
+]
+
+[[tech]]
+name = "Squarespace"
+category = "cms"
+signals = [
+  { where = "header", name = "server", pattern = '^Squarespace$', weight = 0.99 },
+  { where = "html", pattern = 'static1\.squarespace\.com', weight = 0.8 },
+]
+
+[[tech]]
+name = "Webflow"
+category = "cms"
+signals = [
+  { where = "meta", name = "generator", pattern = '^Webflow$', weight = 0.99 },
+  { where = "html", pattern = '\sdata-wf-site="', weight = 0.95 },
+]

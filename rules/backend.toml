@@ -1,0 +1,124 @@
+# Frameworks, languages and platforms that run on the server.
+# The form of a rule is described under "Rules" in the README.
+
+[[tech]]
+name = "ASP.NET Core"
+category = "backend"
+excludes = ["ASP.NET"]
+signals = [
+  { where = "cookie", pattern = '^\.AspNetCore\.', weight = 0.95 },
+  # Both need a server to talk to; blazor.webassembly.js does not.
+  { where = "html", pattern = '_framework/blazor\.(?:server|web)\.js', weight = 0.9 },
+]
+
+[[tech]]
+name = "ASP.NET"
+category = "backend"
+signals = [
+  { where = "header", name = "x-aspnet-version", pattern = '^(?<version>\d+\.\d+(?:\.\d+)?)?', weight = 0.99 },
+  { where = "header", name = "x-aspnetmvc-version", weight = 0.99 },
+  # IIS adds this to whatever it serves through its ASP.NET
+  # module, ASP.NET Core included.
+  { where = "header", name = "x-powered-by", pattern = 'ASP\.NET', weight = 0.6 },
+  { where = "cookie", pattern = '^ASP\.NET_SessionId$', weight = 0.95 },
+  { where = "cookie", pattern = '^\.ASPX(?:AUTH|ANONYMOUS)$', weight = 0.95 },
+  { where = "html", pattern = 'name="__VIEWSTATE"', weight = 0.95 },
+  # Shared with ASP.NET Core.
+  { where = "html", pattern = 'name="__RequestVerificationToken"', weight = 0.6 },
+]
+
+[[tech]]
+name = "PHP"
+category = "backend"
+signals = [
+  { where = "header", name = "x-powered-by", pattern = '^PHP(?:/(?<version>\d+\.\d+(?:\.\d+)?))?', weight = 0.99 },
+  { where = "header", name = "server", pattern = '\bPHP/(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.95 },
+  { where = "cookie", pattern = '^PHPSESSID$', weight = 0.9 },
+]
+
+[[tech]]
+name = "Laravel"
+category = "backend"
+implies = ["PHP"]
+signals = [
+  { where = "cookie", pattern = '^laravel_session$', weight = 0.95 },
+  # Where Laravel's Vite plugin puts what it builds, unless told
+  # otherwise.
+  { where = "script", pattern = '^(?:https?://[^/]+)?/build/assets/[\w.-]+\.js', weight = 0.6 },
+  # Set by Laravel out of the box, and by others that follow the
+  # same convention.
+  { where = "cookie", pattern = '^XSRF-TOKEN$', weight = 0.3 },
+]
+
+[[tech]]
+name = "Django"
+category = "backend"
+implies = ["Python"]
+signals = [
+  { where = "html", pattern = '''name=["']csrfmiddlewaretoken["']''', weight = 0.95 },
+  { where = "cookie", pattern = '^django_language$', weight = 0.9 },
+  { where = "cookie", pattern = '^csrftoken$', weight = 0.7 },
+]
+
+[[tech]]
+name = "Flask"
+category = "backend"
+implies = ["Python"]
+signals = [
+  { where = "header", name = "server", pattern = '^Werkzeug/', weight = 0.8 },
+]
+
+[[tech]]
+name = "Python"
+category = "backend"
+signals = [
+  { where = "header", name = "server", pattern = 'Python/(?<version>\d+\.\d+(?:\.\d+)?)', weight = 0.95 },
+]
+
+[[tech]]
+name = "Ruby on Rails"
+category = "backend"
+implies = ["Ruby"]
+signals = [
+  { where = "meta", name = "csrf-param", pattern = '^authenticity_token$', weight = 0.9 },
+  { where = "html", pattern = 'name="authenticity_token"', weight = 0.8 },
+  # The default session cookie is named after the application.
+  { where = "cookie", pattern = '^_[a-z0-9_]+_session$', weight = 0.6 },
+  # Rack's timing header: any Rack application may send it.
+  { where = "header", name = "x-runtime", pattern = '^\d+\.\d+$', weight = 0.4 },
+]
+
+[[tech]]
+name = "Ruby"
+category = "backend"
+signals = [
+  { where = "header", name = "server", pattern = 'Ruby/(?<version>\d+\.\d+\.\d+)', weight = 0.95 },
+  # Passenger serves Node.js and Python applications as well.
+  { where = "header", name = "x-powered-by", pattern = 'Phusion Passenger', weight = 0.5 },
+]
+
+[[tech]]
+name = "Express"
+category = "backend"
+implies = ["Node.js"]
+signals = [
+  { where = "header", name = "x-powered-by", pattern = '^Express$', weight = 0.99 },
+  { where = "cookie", pattern = '^connect\.sid$', weight = 0.85 },
+]
+
+[[tech]]
+name = "Node.js"
+category = "backend"
+signals = [
+  # Next.js names itself only when its own server answers; a static
+  # export sends no such header.
+  { where = "header", name = "x-powered-by", pattern = '^Next\.js', weight = 0.9 },
+]
+
+[[tech]]
+name = "Java"
+category = "backend"
+signals = [
+  { where = "header", name = "x-powered-by", pattern = '\b(?:Servlet|JSP|JSF)\b', weight = 0.95 },
+  { where = "cookie", pattern = '^JSESSIONID$', weight = 0.9 },
+]

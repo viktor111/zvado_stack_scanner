@@ -1,0 +1,35 @@
+[package]
+name = "zvado_stack_scanner"
+version = "0.1.0"
+edition = "2024"
+description = "zss: scan a website and report the technology stack it appears to run on, with a confidence score for each finding"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+keywords = ["fingerprint", "web", "stack", "scanner", "http"]
+categories = ["command-line-utilities", "web-programming"]
+
+[[bin]]
+name = "zss"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "zstd"] }
+scraper = { version = "0.29.0", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+terminal_size = "0.4.4"
+time = { version = "0.3.55", features = ["formatting"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+unicode-width = "0.2.3"
+url = "2.5.9"
+x509-parser = "0.18.1"
+
+[dev-dependencies]
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio = { version = "1.55.0", features = ["io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

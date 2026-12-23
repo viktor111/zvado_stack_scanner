@@ -1,0 +1,103 @@
+# Web servers.
+# The form of a rule is described under "Rules" in the README.
+
+[[tech]]
+name = "nginx"
+category = "server"
+signals = [
+  { where = "header", name = "server", pattern = '^nginx(?:/(?<version>\d+\.\d+\.\d+))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "OpenResty"
+category = "server"
+implies = ["nginx"]
+signals = [
+  { where = "header", name = "server", pattern = '^openresty(?:/(?<version>\d+\.\d+\.\d+(?:\.\d+)?))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "Apache"
+category = "server"
+signals = [
+  # Not "Apache-Coyote", which is Tomcat.
+  { where = "header", name = "server", pattern = '^Apache(?:/(?<version>\d+\.\d+\.\d+))?(?:\s|$)', weight = 0.99 },
+]
+
+[[tech]]
+name = "Tomcat"
+category = "server"
+implies = ["Java"]
+signals = [
+  { where = "header", name = "server", pattern = '^Apache-Coyote|^Apache Tomcat', weight = 0.95 },
+]
+
+[[tech]]
+name = "Jetty"
+category = "server"
+implies = ["Java"]
+signals = [
+  { where = "header", name = "server", pattern = '^Jetty(?:\((?<version>\d+\.\d+\.\d+))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "IIS"
+category = "server"
+signals = [
+  { where = "header", name = "server", pattern = '^Microsoft-IIS(?:/(?<version>\d+\.\d+))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "Kestrel"
+category = "server"
+implies = ["ASP.NET Core"]
+signals = [
+  { where = "header", name = "server", pattern = '^Kestrel', weight = 0.99 },
+]
+
+[[tech]]
+name = "Caddy"
+category = "server"
+signals = [
+  { where = "header", name = "server", pattern = '^Caddy', weight = 0.99 },
+]
+
+[[tech]]
+name = "LiteSpeed"
+category = "server"
+signals = [
+  { where = "header", name = "server", pattern = '^LiteSpeed', weight = 0.99 },
+  { where = "header", name = "x-litespeed-cache", weight = 0.95 },
+]
+
+[[tech]]
+name = "Envoy"
+category = "server"
+signals = [
+  { where = "header", name = "server", pattern = '^envoy', weight = 0.99 },
+  { where = "header", name = "x-envoy-upstream-service-time", weight = 0.95 },
+]
+
+[[tech]]
+name = "Gunicorn"
+category = "server"
+implies = ["Python"]
+signals = [
+  { where = "header", name = "server", pattern = '^gunicorn(?:/(?<version>\d+\.\d+(?:\.\d+)?))?', weight = 0.99 },
+]
+
+[[tech]]
+name = "Uvicorn"
+category = "server"
+implies = ["Python"]
+signals = [
+  { where = "header", name = "server", pattern = '^uvicorn', weight = 0.99 },
+]
+
+[[tech]]
+name = "Varnish"
+category = "server"
+signals = [
+  { where = "header", name = "x-varnish", weight = 0.95 },
+  { where = "header", name = "via", pattern = '\bvarnish\b', weight = 0.9 },
+]
