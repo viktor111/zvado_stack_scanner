@@ -281,14 +281,16 @@ impl Asked {
     /// The domain's name servers are asked for with `name_servers`.
     async fn answer(self, visit: &Visit, name_servers: bool) -> Option<Dns> {
         let lookups = visit.lookups.as_ref()?;
-        let records = lookups.records(self.host.as_deref(), self.address, name_servers);
-        match timeout_at(visit.deadline, records).await {
-            Ok(dns) => dns,
-            Err(_) => Some(Dns {
-                failed: Some("no name server answered in time".to_string()),
-                ..Dns::default()
-            }),
-        }
+        // No question is given longer than the visit has, and what the
+        // others learnt by then is kept.
+        lookups
+            .records(
+                self.host.as_deref(),
+                self.address,
+                name_servers,
+                visit.deadline,
+            )
+            .await
     }
 }
 
@@ -2698,7 +2700,12 @@ mod tests {
     #[tokio::test]
     async fn the_dns_gets_no_more_time_than_the_visit_has() {
         let port = serve(|_| response("200 OK", &[], "<p>hello</p>")).await;
-        let dns = name_server(&[("www.site.test", "SILENT", "")]).await;
+        let dns = name_server(&[
+            ("www.site.test", "CNAME", "site.platform.test."),
+            ("site.platform.test", "SILENT", ""),
+            ("site.test", "SILENT", ""),
+        ])
+        .await;
         // The name servers would be waited for much longer than the visit
         // may take.
         let fetcher = fetcher_among(
@@ -2720,8 +2727,11 @@ mod tests {
             started.elapsed()
         );
         assert_eq!(visit.body, "<p>hello</p>");
+        // What was learnt by the time the visit was over is kept.
+        let dns = visit.dns.unwrap();
+        assert_eq!(dns.aliases, ["site.platform.test"]);
         assert_eq!(
-            visit.dns.unwrap().failed.as_deref(),
+            dns.failed.as_deref(),
             Some("no name server answered in time")
         );
     }

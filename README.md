@@ -319,15 +319,17 @@ followed as well.
   either is listed as that and not as AWS, unless more points to Amazon than
   to the platform.
 - It costs no time to speak of. The questions are asked while the scripts are
-  read, and each has a few seconds of its own to be answered. A scan of the
-  139 sites zss is tried on took 21 seconds with them and 21 without.
+  read, and each has a few seconds of its own to be answered, and no longer
+  than the scan of the site has. A scan of the 139 sites zss is tried on took
+  21 seconds with them and 21 without.
 - A target given as an address, or by a name without a dot such as
   `localhost`, has nothing asked about it, and a private address is not
   asked what it is called.
 - When the name servers do not answer, a note says so and the scan is
-  otherwise as it would be. After three hosts in a row without any answer,
-  the rest are not asked about. An address without a name is no failure:
-  most have none.
+  otherwise as it would be: what the other questions learnt is kept. After
+  three hosts in a row that the name servers had a second or more to answer
+  about, and said nothing of, the rest are not asked about. An address
+  without a name is no failure: most have none.
 - When a proxy is configured through the environment (`HTTPS_PROXY` and the
   like), the DNS is not asked at all. The proxy looks the names up, and `zss`
   looks none up on its own account: a name is resolved on your machine only

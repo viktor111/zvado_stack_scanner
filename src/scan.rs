@@ -244,6 +244,60 @@ fn api_notes(apis: &Apis) -> Vec<String> {
     notes
 }
 
+/// What there is to say of the questions that the DNS left unanswered, when
+/// it left any: about the site, or else about the hosts that were followed
+/// from it. One note tells it, since what kept the DNS from answering about
+/// the site has mostly kept it from answering about the rest.
+fn dns_note(snapshot: &Snapshot) -> Option<String> {
+    if let Some(dns) = &snapshot.dns
+        && let Some(reason) = &dns.failed
+    {
+        let nothing =
+            dns.aliases.is_empty() && dns.name_servers.is_empty() && dns.reverse.is_empty();
+        return Some(match nothing {
+            true => format!(
+                "the DNS was not heard from ({reason}), so what it tells of where the site \
+                 is kept is missing"
+            ),
+            false => format!(
+                "the DNS left a question unanswered ({reason}), so some of what it tells of \
+                 where the site is kept may be missing"
+            ),
+        });
+    }
+
+    let unheard: Vec<(&str, &str)> = snapshot
+        .apis
+        .iter()
+        .flat_map(|apis| &apis.followed)
+        .filter_map(|followed| match &followed.outcome {
+            Outcome::Answered(answer) => {
+                let reason = answer.dns.as_ref()?.failed.as_deref()?;
+                Some((followed.url.as_str(), reason))
+            }
+            Outcome::Failed(_) => None,
+        })
+        .collect();
+    match unheard.as_slice() {
+        [] => None,
+        [(url, reason)] => {
+            let host = Url::parse(url)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_string))
+                .unwrap_or_else(|| url.to_string());
+            Some(format!(
+                "the DNS left a question about {host} unanswered ({reason}), so some of what \
+                 it tells of where that host is kept may be missing"
+            ))
+        }
+        [(_, reason), ..] => Some(format!(
+            "the DNS left questions about {} of the hosts that were followed unanswered \
+             ({reason}), so some of what it tells of where those are kept may be missing",
+            unheard.len()
+        )),
+    }
+}
+
 /// How many of a page's scripts were fetched and looked into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ScriptsRead {
@@ -317,12 +371,7 @@ impl Report {
         if let Some(apis) = &snapshot.apis {
             notes.extend(api_notes(apis));
         }
-        if let Some(reason) = snapshot.dns.as_ref().and_then(|dns| dns.failed.as_ref()) {
-            notes.push(format!(
-                "the DNS was not heard from ({reason}), so what it tells of where the site \
-                 is kept is missing"
-            ));
-        }
+        notes.extend(dns_note(&snapshot));
 
         let (technologies, hidden) = likely(detect::detect(rules, &snapshot), min_confidence);
         let scripts = snapshot.script_count.map(|count| ScriptsRead {
@@ -1436,6 +1485,79 @@ mod tests {
         );
     }
 
+    /// A visit to `www.site.test` that followed `hosts`, with what the DNS
+    /// said of the site and of each host.
+    fn followed_with(site: Dns, hosts: &[(&str, Dns)]) -> Snapshot {
+        let mut visit = placed(site);
+        visit.apis = Some(Apis {
+            followed: hosts
+                .iter()
+                .map(|(host, dns)| {
+                    let mut api = snapshot(&[], "");
+                    api.hops[0].url = format!("https://{host}/");
+                    api.dns = Some(dns.clone());
+                    Followed {
+                        url: format!("https://{host}/"),
+                        named_in: "the page".into(),
+                        outcome: Outcome::Answered(Box::new(api)),
+                    }
+                })
+                .collect(),
+            ..Apis::default()
+        });
+        visit
+    }
+
+    #[test]
+    fn a_dns_that_was_not_heard_from_about_a_followed_host_is_noted() {
+        let target = Target::parse("www.site.test").unwrap();
+        let silent = Dns {
+            failed: Some("no name server answered in time".into()),
+            ..Dns::default()
+        };
+        let notes = |site: Dns, hosts: &[(&str, Dns)]| {
+            Report::of(&target, followed_with(site, hosts), &Rules::built_in(), 50).notes
+        };
+
+        assert_eq!(
+            notes(
+                Dns::default(),
+                &[
+                    ("api.site.test", silent.clone()),
+                    ("cdn.site.test", Dns::default())
+                ]
+            ),
+            [
+                "the DNS left a question about api.site.test unanswered (no name server \
+                 answered in time), so some of what it tells of where that host is kept may \
+                 be missing"
+            ]
+        );
+        assert_eq!(
+            notes(
+                Dns::default(),
+                &[
+                    ("api.site.test", silent.clone()),
+                    ("cdn.site.test", silent.clone())
+                ]
+            ),
+            [
+                "the DNS left questions about 2 of the hosts that were followed unanswered \
+                 (no name server answered in time), so some of what it tells of where those \
+                 are kept may be missing"
+            ]
+        );
+        // What kept it from answering about the site is told once.
+        assert_eq!(
+            notes(silent.clone(), &[("api.site.test", silent)]),
+            [
+                "the DNS was not heard from (no name server answered in time), so what it \
+                 tells of where the site is kept is missing"
+            ]
+        );
+        assert!(notes(Dns::default(), &[("api.site.test", Dns::default())]).is_empty());
+    }
+
     #[test]
     fn a_dns_that_was_not_heard_from_is_noted() {
         let target = Target::parse("www.site.test").unwrap();
@@ -1455,6 +1577,27 @@ mod tests {
         );
         // The scan itself went well.
         assert_eq!(report.error, None);
+
+        // Where some of it was learnt, the note does not say that none was.
+        let partly = Dns {
+            aliases: vec!["cname.vercel-dns.com".into()],
+            failed: Some("no name server answered in time".into()),
+            ..Dns::default()
+        };
+        let report = Report::of(&target, placed(partly), &Rules::built_in(), 50);
+        assert_eq!(
+            report.notes,
+            [
+                "the DNS left a question unanswered (no name server answered in time), so \
+                 some of what it tells of where the site is kept may be missing"
+            ]
+        );
+        let found: Vec<&str> = report
+            .technologies
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(found, ["Vercel"]);
 
         // A scan that left the DNS alone has nothing to note.
         let mut unasked = placed(Dns::default());

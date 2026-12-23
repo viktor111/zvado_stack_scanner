@@ -52,6 +52,11 @@ const ADDRESS_BUDGET: Duration = Duration::from_secs(2);
 /// reached, every further host would wait as long for nothing.
 const GIVE_UP_AFTER: u32 = 3;
 
+/// How long a question about a name has to have gone unanswered for that to
+/// count against the name servers. A visit that was nearly out of time when
+/// the DNS was asked says nothing of whether they can be reached.
+const HEARD_OUT: Duration = Duration::from_secs(1);
+
 /// Asks the DNS about hosts.
 pub struct Lookups {
     /// What to ask through, or why nothing can be asked.
@@ -99,8 +104,11 @@ impl Lookups {
     }
 
     /// What the DNS says of `host` and of `address`, the address a page
-    /// came from. `None` when there is nothing to ask: the DNS knows no
-    /// names without a dot and none for private addresses.
+    /// came from, as far as it is learnt by `deadline`. `None` when there
+    /// is nothing to ask: the DNS knows no names without a dot, and a host
+    /// that was given as an address has no name to ask about. An address
+    /// is asked what it is called only for a host with a name, and only
+    /// when it is a public one.
     ///
     /// With `name_servers`, those of the domain that `host` is in are asked
     /// for as well: of the name that was registered, which for
@@ -110,16 +118,15 @@ impl Lookups {
         host: Option<&str>,
         address: Option<IpAddr>,
         name_servers: bool,
+        deadline: Instant,
     ) -> Option<Dns> {
         let known = |name: &&str| name.contains('.') && name.parse::<IpAddr>().is_err();
-        let host = host.map(|host| host.trim_end_matches('.')).filter(known);
-        let domain = host
-            .filter(|_| name_servers)
-            .map(|host| psl::domain_str(host).unwrap_or(host));
-        let address = address.filter(|address| guard::is_public(*address));
-        if host.is_none() && address.is_none() {
-            return None;
-        }
+        let host = host.map(|host| host.trim_end_matches('.')).filter(known)?;
+        let domain = name_servers.then(|| psl::domain_str(host).unwrap_or(host));
+        // An IPv4 address is asked about as one, however it is carried.
+        let address = address
+            .map(|address| address.to_canonical())
+            .filter(|address| guard::is_public(*address));
 
         let failed = |reason: &str| {
             Some(Dns {
@@ -134,21 +141,23 @@ impl Lookups {
         if self.silent.load(Ordering::Relaxed) >= GIVE_UP_AFTER {
             return failed("no name server answered about earlier hosts, so none was asked");
         }
+        let now = Instant::now();
+        if deadline <= now {
+            return failed("the time for the visit was up before the DNS could be asked");
+        }
 
         // Each question has its own time, so that one that is slow to be
-        // answered costs no more than its own answer.
+        // answered costs no more than its own answer, and none has longer
+        // than the visit. What the others learnt by then is kept.
+        let until = |budget: Duration| deadline.min(now + budget);
+        let name_until = until(self.name_budget);
         let (aliases, name_servers, reverse) = tokio::join!(
-            async {
-                match host {
-                    Some(host) => aliases(resolver, host, Instant::now() + self.name_budget).await,
-                    None => Answer::default(),
-                }
-            },
+            aliases(resolver, host, name_until),
             async {
                 match domain {
                     Some(domain) => {
-                        let until = Instant::now() + self.name_budget;
-                        let found = ask(resolver, absolute(domain), RecordType::NS, until).await;
+                        let found =
+                            ask(resolver, absolute(domain), RecordType::NS, name_until).await;
                         names(found, |data| match data {
                             RData::NS(server) => Some(&server.0),
                             _ => None,
@@ -161,7 +170,7 @@ impl Lookups {
                 match address {
                     Some(address) => {
                         let name = absolute(&Name::from(address).to_ascii());
-                        let until = Instant::now() + self.address_budget;
+                        let until = until(self.address_budget);
                         let found = ask(resolver, name, RecordType::PTR, until).await;
                         names(found, |data| match data {
                             RData::PTR(name) => Some(&name.0),
@@ -174,19 +183,24 @@ impl Lookups {
         );
 
         // One answer shows that the name servers can be reached, whatever
-        // became of the other questions.
-        let answers = [&aliases, &name_servers, &reverse];
-        if answers.iter().any(|answer| answer.answered) {
+        // became of the other questions. Silence about the name counts
+        // against them where they had the time to answer. Silence about an
+        // address does not: it is the usual way for one to have no name,
+        // since many are in a part of the DNS that nobody serves.
+        let heard_out = name_until.duration_since(now) >= self.name_budget.min(HEARD_OUT);
+        let silence = aliases.unanswered.is_some() || name_servers.unanswered.is_some();
+        if [&aliases, &name_servers, &reverse]
+            .iter()
+            .any(|answer| answer.answered)
+        {
             self.silent.store(0, Ordering::Relaxed);
-        } else if answers.iter().any(|answer| answer.unanswered.is_some()) {
+        } else if silence && heard_out {
             self.silent.fetch_add(1, Ordering::Relaxed);
         }
         Some(Dns {
             aliases: aliases.names,
             name_servers: name_servers.names,
             reverse: reverse.names,
-            // Silence about an address is the usual way for it to have no
-            // name: many are in a part of the DNS that nobody serves.
             failed: aliases.unanswered.or(name_servers.unanswered),
         })
     }
@@ -332,6 +346,11 @@ mod tests {
         Some(text.parse().unwrap())
     }
 
+    /// A time by which every answer has long come.
+    fn later() -> Instant {
+        Instant::now() + Duration::from_secs(30)
+    }
+
     #[tokio::test]
     async fn a_host_is_followed_through_the_names_it_is_an_alias_for() {
         let server = name_server(&[
@@ -342,7 +361,7 @@ mod tests {
         .await;
 
         let dns = lookups(&server)
-            .records(Some("WWW.Site.test."), None, false)
+            .records(Some("WWW.Site.test."), None, false, later())
             .await
             .unwrap();
 
@@ -364,14 +383,14 @@ mod tests {
     async fn a_host_that_is_no_alias_has_none() {
         let server = name_server(&[("site.test", "NS", "ns1.dns.test.")]).await;
         let dns = lookups(&server)
-            .records(Some("site.test"), None, false)
+            .records(Some("site.test"), None, false, later())
             .await
             .unwrap();
         assert_eq!(dns, Dns::default());
 
         // Nor has a host that the DNS does not know.
         let dns = lookups(&server)
-            .records(Some("gone.site.test"), None, true)
+            .records(Some("gone.site.test"), None, true, later())
             .await
             .unwrap();
         assert_eq!(dns.aliases, Vec::<String>::new());
@@ -387,7 +406,7 @@ mod tests {
         ])
         .await;
         let dns = lookups(&server)
-            .records(Some("a.site.test"), None, false)
+            .records(Some("a.site.test"), None, false, later())
             .await
             .unwrap();
         assert_eq!(dns.aliases, ["b.site.test", "c.site.test"]);
@@ -410,7 +429,7 @@ mod tests {
         let server = name_server(&records).await;
 
         let dns = lookups(&server)
-            .records(Some("n0.site.test"), None, false)
+            .records(Some("n0.site.test"), None, false, later())
             .await
             .unwrap();
         assert_eq!(dns.aliases.len(), MAX_ALIASES);
@@ -431,7 +450,7 @@ mod tests {
         .await;
 
         let dns = lookups(&server)
-            .records(Some("www.shop.site.co.uk"), None, true)
+            .records(Some("www.shop.site.co.uk"), None, true, later())
             .await
             .unwrap();
         assert_eq!(dns.name_servers, ["ns1.keeper.test", "ns2.keeper.test"]);
@@ -449,7 +468,7 @@ mod tests {
     async fn name_servers_are_asked_for_only_when_wanted() {
         let server = name_server(&[("site.test", "NS", "ns1.keeper.test.")]).await;
         let dns = lookups(&server)
-            .records(Some("api.site.test"), None, false)
+            .records(Some("api.site.test"), None, false, later())
             .await
             .unwrap();
         assert!(dns.name_servers.is_empty());
@@ -469,14 +488,24 @@ mod tests {
         .await;
         let lookups = lookups(&server);
 
-        let dns = lookups.records(None, address("34.9.8.7"), false).await;
-        assert_eq!(dns.unwrap().reverse, ["7.8.9.34.bc.cloud.test"]);
-        let dns = lookups.records(None, address("2603:fe80::1"), false).await;
-        assert_eq!(dns.unwrap().reverse, ["six.edge.test"]);
-
+        let called = async |at: &str| {
+            let dns = lookups.records(Some("www.site.test"), address(at), false, later());
+            dns.await.unwrap().reverse
+        };
+        assert_eq!(called("34.9.8.7").await, ["7.8.9.34.bc.cloud.test"]);
+        assert_eq!(called("2603:fe80::1").await, ["six.edge.test"]);
+        // An IPv4 address is asked about as one, however it is carried.
+        assert_eq!(called("::ffff:34.9.8.7").await, ["7.8.9.34.bc.cloud.test"]);
         // An address may well have no name.
-        let dns = lookups.records(None, address("34.9.8.8"), false).await;
-        assert_eq!(dns.unwrap(), Dns::default());
+        assert_eq!(called("34.9.8.8").await, Vec::<String>::new());
+        assert!(
+            !server
+                .asked()
+                .iter()
+                .any(|asked| asked.contains("ip6.arpa") && asked.contains("f.f.f.f")),
+            "{:?}",
+            server.asked()
+        );
     }
 
     #[tokio::test]
@@ -484,24 +513,28 @@ mod tests {
         let server = name_server(&[]).await;
         let lookups = lookups(&server);
 
-        // A name of this network, an address in place of a name, and
-        // addresses that are nobody's on the internet.
+        // A name of this network, and an address in place of a name: a
+        // target that was given as an address has nothing asked about it,
+        // wherever the address is.
         for (host, at) in [
             (Some("localhost"), "127.0.0.1"),
             (Some("intranet"), "10.1.2.3"),
             (Some("192.168.1.20"), "192.168.1.20"),
             (Some("[::1]"), "::1"),
+            (Some("34.9.8.7"), "34.9.8.7"),
             (None, "169.254.10.10"),
+            (None, "34.9.8.7"),
+            (None, "2603:fe80::1"),
         ] {
-            let dns = lookups.records(host, address(at), true).await;
+            let dns = lookups.records(host, address(at), true, later()).await;
             assert_eq!(dns, None, "{host:?} at {at}");
         }
-        assert_eq!(lookups.records(None, None, true).await, None);
+        assert_eq!(lookups.records(None, None, true, later()).await, None);
         assert_eq!(server.asked(), Vec::<String>::new());
 
         // A host with a name is asked about, though its address is private.
         let dns = lookups
-            .records(Some("build.corp.test"), address("10.1.2.3"), true)
+            .records(Some("build.corp.test"), address("10.1.2.3"), true, later())
             .await;
         assert_eq!(dns, Some(Dns::default()));
         assert_eq!(server.asked(), ["CNAME build.corp.test", "NS corp.test"]);
@@ -517,7 +550,7 @@ mod tests {
         .await;
 
         let dns = impatient(&server)
-            .records(Some("www.site.test"), address("34.9.8.7"), true)
+            .records(Some("www.site.test"), address("34.9.8.7"), true, later())
             .await
             .unwrap();
 
@@ -538,7 +571,7 @@ mod tests {
         .await;
 
         let dns = impatient(&server)
-            .records(Some("www.site.test"), None, true)
+            .records(Some("www.site.test"), None, true, later())
             .await
             .unwrap();
 
@@ -562,7 +595,10 @@ mod tests {
         let lookups = impatient(&server);
 
         for host in ["one.test", "two.test", "three.test"] {
-            let dns = lookups.records(Some(host), None, false).await.unwrap();
+            let dns = lookups
+                .records(Some(host), None, false, later())
+                .await
+                .unwrap();
             assert_eq!(
                 dns.failed.as_deref(),
                 Some("no name server answered in time")
@@ -572,7 +608,7 @@ mod tests {
         assert_eq!(asked.len(), 3);
 
         let dns = lookups
-            .records(Some("four.test"), None, true)
+            .records(Some("four.test"), None, true, later())
             .await
             .unwrap();
         assert_eq!(
@@ -580,6 +616,112 @@ mod tests {
             Some("no name server answered about earlier hosts, so none was asked")
         );
         assert_eq!(server.asked(), asked);
+    }
+
+    #[tokio::test]
+    async fn what_was_learnt_when_the_visits_time_is_up_is_kept() {
+        let server = name_server(&[
+            ("www.site.test", "CNAME", "site.platform.test."),
+            ("site.test", "SILENT", ""),
+            ("7.8.9.34.in-addr.arpa", "PTR", "7.8.9.34.bc.cloud.test."),
+        ])
+        .await;
+        // Patient lookups, in a visit that has not long to go: the time
+        // that the one silent question would take is not there.
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(400);
+        let dns = lookups(&server)
+            .records(Some("www.site.test"), address("34.9.8.7"), true, deadline)
+            .await
+            .unwrap();
+
+        assert_eq!(dns.aliases, ["site.platform.test"]);
+        assert_eq!(dns.reverse, ["7.8.9.34.bc.cloud.test"]);
+        assert!(dns.name_servers.is_empty());
+        assert_eq!(
+            dns.failed.as_deref(),
+            Some("no name server answered in time")
+        );
+        let taken = started.elapsed();
+        assert!(taken >= Duration::from_millis(350), "{taken:?}");
+        assert!(taken < Duration::from_secs(2), "{taken:?}");
+    }
+
+    #[tokio::test]
+    async fn a_visit_whose_time_is_up_asks_nothing() {
+        let server = name_server(&[("www.site.test", "CNAME", "site.platform.test.")]).await;
+        let dns = lookups(&server)
+            .records(Some("www.site.test"), None, true, Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            dns.failed.as_deref(),
+            Some("the time for the visit was up before the DNS could be asked")
+        );
+        assert_eq!(server.asked(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn silence_counts_against_the_name_servers_only_where_they_had_time() {
+        let server = name_server(&[
+            ("one.test", "SILENT", ""),
+            ("two.test", "SILENT", ""),
+            ("three.test", "SILENT", ""),
+            ("four.test", "SILENT", ""),
+            ("five.test", "SILENT", ""),
+        ])
+        .await;
+        let lookups = impatient(&server);
+
+        // Visits that were all but over when the DNS was asked: that
+        // nothing came in so short a time does not show the name servers
+        // to be out of reach, and the next host is asked about all the same.
+        for host in ["one.test", "two.test", "three.test", "four.test"] {
+            let deadline = Instant::now() + Duration::from_millis(40);
+            let dns = lookups.records(Some(host), None, false, deadline).await;
+            assert_eq!(
+                dns.unwrap().failed.as_deref(),
+                Some("no name server answered in time")
+            );
+        }
+        assert_eq!(server.asked().len(), 4);
+        assert_eq!(lookups.silent.load(Ordering::Relaxed), 0);
+
+        // Given a second, three silences are enough, also in visits that
+        // end before the questions would have been given up on.
+        let lookups = Lookups::at(server.address, Duration::from_secs(5));
+        let deadline = Instant::now() + HEARD_OUT + Duration::from_millis(200);
+        let silent = |host: &'static str| lookups.records(Some(host), None, false, deadline);
+        let started = Instant::now();
+        tokio::join!(silent("one.test"), silent("two.test"), silent("three.test"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(lookups.silent.load(Ordering::Relaxed), 3);
+
+        let dns = lookups
+            .records(Some("five.test"), None, false, later())
+            .await;
+        assert_eq!(
+            dns.unwrap().failed.as_deref(),
+            Some("no name server answered about earlier hosts, so none was asked")
+        );
+        assert!(!server.asked().contains(&"CNAME five.test".to_string()));
+    }
+
+    #[tokio::test]
+    async fn silence_about_an_address_does_not_count_against_the_name_servers() {
+        let server = name_server(&[
+            ("7.8.9.34.in-addr.arpa", "SILENT", ""),
+            ("www.site.test", "SILENT", ""),
+        ])
+        .await;
+        let lookups = impatient(&server);
+
+        // The name is answered for, if only with there being no such name.
+        for _ in 0..4 {
+            let dns = lookups.records(Some("gone.test"), address("34.9.8.7"), false, later());
+            assert_eq!(dns.await.unwrap().failed, None);
+        }
+        assert_eq!(lookups.silent.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -602,10 +744,13 @@ mod tests {
             "three.test",
             "one.test",
         ] {
-            lookups.records(Some(host), None, false).await.unwrap();
+            lookups
+                .records(Some(host), None, false, later())
+                .await
+                .unwrap();
         }
         let dns = lookups
-            .records(Some("www.site.test"), None, false)
+            .records(Some("www.site.test"), None, false, later())
             .await
             .unwrap();
         assert_eq!(dns.aliases, ["site.platform.test"]);
