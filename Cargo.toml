@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "zss: scan a website and report the technology stack it appears to run on, with a confidence score for each finding"
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/viktor111/zvado_stack_scanner"
 readme = "README.md"
 keywords = ["fingerprint", "web", "stack", "scanner", "http"]
 categories = ["command-line-utilities", "web-programming"]
