@@ -10,10 +10,10 @@ $ zss jquery.com
 ╭─ jquery.com ─────────────────────────────────────────────────────── 4 found ─╮
 │ Page      https://jquery.com/                                                │
 │           200 OK, 3 scripts read                                             │
-│ Frontend  jQuery 4.1.0   ████████████████████  99%                           │
-│ Backend   PHP 8.4.29     ████████████████████  99%                           │
-│ CMS       WordPress 7.1  ████████████████████  99%                           │
-│ CDN       Cloudflare     ████████████████████  99%                           │
+│ Frontend  jQuery 4.1.0   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
+│ Backend   PHP 8.4.29     ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
+│ CMS       WordPress 7.1  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
+│ CDN       Cloudflare     ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
 ╰──────────────────────────────────────────────────────────────────────────────╯
 
 1 target scanned: 4 technologies found
@@ -162,17 +162,17 @@ $ zss jquery.com --explain
 ╭─ jquery.com ─────────────────────────────────────────────────────── 4 found ─╮
 │ Page      https://jquery.com/                                                │
 │           200 OK, 3 scripts read                                             │
-│ Frontend  jQuery 4.1.0   ████████████████████  99%                           │
+│ Frontend  jQuery 4.1.0   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
 │             script https://code.jquery.com/jquery-4.1.0.min.js               │
 │             code in jquery-4.1.0.min.js: jQuery v4.1.0 | (c)                 │
-│ Backend   PHP 8.4.29     ████████████████████  99%                           │
+│ Backend   PHP 8.4.29     ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
 │             header x-powered-by: PHP/8.4.29                                  │
 │             implied by WordPress                                             │
-│ CMS       WordPress 7.1  ████████████████████  99%                           │
+│ CMS       WordPress 7.1  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
 │             meta generator: WordPress 7.1                                    │
 │             header link: <https://jquery.com/wp-json/>; rel="https://api.w.… │
 │             html /wp-content/themes/                                         │
-│ CDN       Cloudflare     ████████████████████  99%                           │
+│ CDN       Cloudflare     ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                           │
 │             header cf-ray: a6e8ff9b8dc50706-HEL                              │
 │             header cf-cache-status: HIT                                      │
 │             header server: cloudflare                                        │

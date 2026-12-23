@@ -260,6 +260,15 @@ fn card_rows(report: &Report, inner: usize, explain: bool) -> Vec<Row> {
     rows
 }
 
+/// What the filled part of a bar is drawn with. Not the full block: that
+/// one fills its line from top to bottom, so the bars of rows one under the
+/// other run together into a single slab. This one stops an eighth short of
+/// the top, which leaves a thin gap between a bar and the one above it.
+const BAR: &str = "▇";
+
+/// What the rest of a bar is drawn with.
+const BAR_REST: &str = "░";
+
 /// A technology's name with its version, as a card and a table show it.
 fn title(detection: &Detection) -> String {
     match &detection.version {
@@ -315,8 +324,8 @@ impl Columns {
         if self.bar > 0 {
             let filled = (usize::from(confidence) * self.bar + 50) / 100;
             spans.push(plain(&" ".repeat(GAP)));
-            spans.push(span(&"█".repeat(filled), Paint::confidence(confidence)));
-            spans.push(dim(&"░".repeat(self.bar - filled)));
+            spans.push(span(&BAR.repeat(filled), Paint::confidence(confidence)));
+            spans.push(dim(&BAR_REST.repeat(self.bar - filled)));
         }
         spans.push(plain(&format!(
             "{}{:>PERCENT_WIDTH$}",
@@ -586,10 +595,10 @@ mod tests {
             [
                 "Page      https://site.test/",
                 "          200 OK",
-                "Frontend  React 18.2.0  ███████████████████░  96%",
-                "          Next.js       ███████████████████░  93%",
-                "Backend   Express       ████████████░░░░░░░░  61%",
-                "Server    nginx 1.25.3  ████████████████████  99%",
+                "Frontend  React 18.2.0  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  96%",
+                "          Next.js       ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  93%",
+                "Backend   Express       ▇▇▇▇▇▇▇▇▇▇▇▇░░░░░░░░  61%",
+                "Server    nginx 1.25.3  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%",
             ]
         );
         assert_card_is_rectangular(&lines, 60);
@@ -631,7 +640,7 @@ mod tests {
     #[test]
     fn a_narrow_card_shortens_the_bar_and_then_drops_it() {
         let react = |width| card_text(a_stack(), width, PLAIN)[2].clone();
-        let bar = |filled: usize, empty: usize| "█".repeat(filled) + &"░".repeat(empty);
+        let bar = |filled: usize, empty: usize| "▇".repeat(filled) + &"░".repeat(empty);
 
         // Names take the 12 columns the longest needs, the percentage 5 with
         // its gap, and the bar what is left of the room, up to 20.
@@ -666,11 +675,11 @@ mod tests {
 
         assert_eq!(
             rows[2],
-            format!("Frontend  A technology with a …  {}  96%", "█".repeat(8))
+            format!("Frontend  A technology with a …  {}  96%", "▇".repeat(8))
         );
         assert_eq!(
             rows[3],
-            format!("          {:<21}  {}░  93%", "Next.js", "█".repeat(7))
+            format!("          {:<21}  {}░  93%", "Next.js", "▇".repeat(7))
         );
     }
 
@@ -682,7 +691,7 @@ mod tests {
 
         let rows = card_text(report, 80, PLAIN);
 
-        let bar = "█".repeat(19) + "░";
+        let bar = "▇".repeat(19) + "░";
         assert_eq!(
             rows[2],
             format!("Frontend  A technology with a remarka…  {bar}  96%")
@@ -714,9 +723,9 @@ mod tests {
         assert_eq!(
             rows[2..7],
             [
-                "Frontend  React 18.2.0  ███████████████████░  96%",
+                "Frontend  React 18.2.0  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  96%",
                 "            header x-made-with: React",
-                "          Next.js       ███████████████████░  93%",
+                "          Next.js       ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  93%",
                 r#"            html id="__NEXT_DATA__""#,
                 "            header x-powered-by: Next.js",
             ]
