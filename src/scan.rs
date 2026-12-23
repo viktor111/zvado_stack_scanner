@@ -12,7 +12,7 @@ use crate::cert::CertInfo;
 use crate::detect::{self, Detection};
 use crate::fetch::Fetcher;
 use crate::rules::Rules;
-use crate::snapshot::{Apis, Followed, Outcome, Probe, Snapshot};
+use crate::snapshot::{Apis, Dns, Followed, Outcome, Probe, Snapshot};
 use crate::store::Store;
 use crate::target::Target;
 use crate::text;
@@ -59,6 +59,8 @@ pub struct Report {
     pub probes: Option<Vec<Probed>>,
     /// The certificate of the server that sent the page.
     pub certificate: Option<CertInfo>,
+    /// What the DNS says of the host that sent the page, when it was asked.
+    pub dns: Option<Dns>,
     /// Why the target was not scanned, when it was not.
     pub error: Option<String>,
 }
@@ -126,6 +128,8 @@ pub struct Api {
     /// that was asked for.
     pub probes: Option<Vec<Probed>>,
     pub certificate: Option<CertInfo>,
+    /// What the DNS says of the host, when it was asked.
+    pub dns: Option<Dns>,
     /// Why the host was not visited, when it was not.
     pub error: Option<String>,
 }
@@ -147,6 +151,7 @@ impl Api {
                     hidden: 0,
                     probes: None,
                     certificate: None,
+                    dns: None,
                     error: Some(error),
                 };
             }
@@ -166,6 +171,7 @@ impl Api {
             hidden,
             probes: Probed::all(&answer.probes),
             certificate: answer.certificate,
+            dns: answer.dns,
             error: None,
         }
     }
@@ -262,6 +268,7 @@ impl Report {
             apis: None,
             probes: None,
             certificate: None,
+            dns: None,
             error: Some(error),
         }
     }
@@ -310,6 +317,12 @@ impl Report {
         if let Some(apis) = &snapshot.apis {
             notes.extend(api_notes(apis));
         }
+        if let Some(reason) = snapshot.dns.as_ref().and_then(|dns| dns.failed.as_ref()) {
+            notes.push(format!(
+                "the DNS was not heard from ({reason}), so what it tells of where the site \
+                 is kept is missing"
+            ));
+        }
 
         let (technologies, hidden) = likely(detect::detect(rules, &snapshot), min_confidence);
         let scripts = snapshot.script_count.map(|count| ScriptsRead {
@@ -336,6 +349,7 @@ impl Report {
                     .collect()
             }),
             certificate: snapshot.certificate,
+            dns: snapshot.dns,
             error: None,
         }
     }
@@ -499,6 +513,7 @@ mod tests {
             allow_private: false,
             follow_apis,
             deep,
+            dns: false,
         })
         .unwrap();
         Scanner::new(
@@ -1351,5 +1366,101 @@ mod tests {
             Some("not a snapshot: EOF while parsing a value at line 1 column 0")
         );
         assert_eq!(report.url, None);
+    }
+
+    // What the DNS says.
+
+    /// A visit to `https://www.site.test/` that showed nothing, of whose
+    /// host the DNS says `dns`.
+    fn placed(dns: Dns) -> Snapshot {
+        let mut visit = snapshot(&[("content-type", "text/html")], "<p>hello</p>");
+        visit.hops[0].url = "https://www.site.test/".into();
+        visit.dns = Some(dns);
+        visit
+    }
+
+    #[test]
+    fn what_the_dns_says_is_reported_with_what_it_shows() {
+        let dns = Dns {
+            aliases: vec!["cname.vercel-dns.com".into()],
+            name_servers: vec!["ns1.keeper.test".into()],
+            reverse: Vec::new(),
+            failed: None,
+        };
+        let target = Target::parse("www.site.test").unwrap();
+
+        let report = Report::of(&target, placed(dns.clone()), &Rules::built_in(), 50);
+
+        assert_eq!(names(&report), ["Vercel"]);
+        assert_eq!(
+            report.technologies[0].evidence,
+            ["host is an alias for cname.vercel-dns.com"]
+        );
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(report.dns, Some(dns));
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["dns"]["aliases"][0], "cname.vercel-dns.com");
+        assert_eq!(json["dns"]["name_servers"][0], "ns1.keeper.test");
+    }
+
+    #[test]
+    fn what_the_dns_says_of_a_followed_host_is_reported_with_that_host() {
+        let mut api = snapshot(&[("x-powered-by", "Express")], "Cannot GET /");
+        api.hops[0].url = "https://api.site.test/".into();
+        api.hops[0].status = 404;
+        api.dns = Some(Dns {
+            aliases: vec!["frozen-river-1234.herokudns.com".into()],
+            ..Dns::default()
+        });
+        let mut visit = placed(Dns::default());
+        visit.apis = Some(Apis {
+            followed: vec![Followed {
+                url: "https://api.site.test/".into(),
+                named_in: "the page".into(),
+                outcome: Outcome::Answered(Box::new(api)),
+            }],
+            ..Apis::default()
+        });
+        let target = Target::parse("www.site.test").unwrap();
+
+        let report = Report::of(&target, visit, &Rules::built_in(), 50);
+
+        // The page's host is nowhere in particular. The API's is on Heroku.
+        assert!(report.technologies.is_empty());
+        let api = &report.followed()[0];
+        let found: Vec<&str> = api.technologies.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(found, ["Express", "Node.js", "Heroku"]);
+        assert_eq!(
+            api.dns.as_ref().unwrap().aliases,
+            ["frozen-river-1234.herokudns.com"]
+        );
+    }
+
+    #[test]
+    fn a_dns_that_was_not_heard_from_is_noted() {
+        let target = Target::parse("www.site.test").unwrap();
+        let silent = Dns {
+            failed: Some("no name server answered in time".into()),
+            ..Dns::default()
+        };
+
+        let report = Report::of(&target, placed(silent), &Rules::built_in(), 50);
+
+        assert_eq!(
+            report.notes,
+            [
+                "the DNS was not heard from (no name server answered in time), so what it \
+              tells of where the site is kept is missing"
+            ]
+        );
+        // The scan itself went well.
+        assert_eq!(report.error, None);
+
+        // A scan that left the DNS alone has nothing to note.
+        let mut unasked = placed(Dns::default());
+        unasked.dns = None;
+        let report = Report::of(&target, unasked, &Rules::built_in(), 50);
+        assert!(report.notes.is_empty(), "{:?}", report.notes);
+        assert_eq!(report.dns, None);
     }
 }

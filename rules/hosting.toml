@@ -1,5 +1,12 @@
 # Hosting platforms and clouds.
 # The form of a rule is described under "Rules" in the README.
+#
+# A platform hands out names under a domain of its own, and a site with a
+# name of its own is an alias for one of those, so the names a host goes by
+# tell the platform where no header does. An address tells by the name its
+# owner gave it. Name servers tell least: many a site has its DNS kept by
+# one company and its pages by another, so only the name servers that come
+# with the hosting are listed.
 
 [[tech]]
 name = "Vercel"
@@ -10,15 +17,25 @@ signals = [
   { where = "header", name = "server", pattern = '^Vercel$', weight = 0.99 },
   # The whole of what it answers where a deployment has nothing.
   { where = "error-page", pattern = '^The page could not be found\s+NOT_FOUND', weight = 0.9 },
+  { where = "host", pattern = '(?:^|\.)vercel\.app$|(?:^|\.)now\.sh$|(?:^|\.)vercel-dns(?:-\d+)?\.com$', weight = 0.95 },
+  # The domain is in Vercel's hands, which does not put every host in it
+  # there.
+  { where = "name-server", pattern = '(?:^|\.)vercel-dns\.com$', weight = 0.6 },
 ]
 
 [[tech]]
 name = "Netlify"
 category = "hosting"
+# Netlify's own servers are on Amazon's network, which shows in what their
+# addresses are called.
+excludes = ["AWS"]
 signals = [
   { where = "header", name = "x-nf-request-id", weight = 0.99 },
   { where = "header", name = "server", pattern = '^Netlify', weight = 0.99 },
   { where = "error-page", pattern = '''Looks like you(?:'|&#39;|&apos;|’)ve followed a broken link or entered a URL that doesn(?:'|&#39;|&apos;|’)t exist on this site''', weight = 0.9 },
+  # Under netlify.com only the names it made up for sites, which end in a
+  # number: the rest of that domain is the company's own.
+  { where = "host", pattern = '(?:^|\.)netlify\.app$|(?:^|\.)netlifyglobalcdn\.com$|-[0-9a-f]{5,6}\.netlify\.com$', weight = 0.95 },
 ]
 
 [[tech]]
@@ -28,6 +45,10 @@ signals = [
   # In this spelling. github.com itself answers as "github.com".
   { where = "header", name = "server", pattern = '(?-i)^GitHub\.com$', weight = 0.95 },
   { where = "error-page", pattern = '<title>(?:Page|Site) not found &middot; GitHub Pages</title>', weight = 0.95 },
+  { where = "host", pattern = '(?:^|\.)github\.io$', weight = 0.95 },
+  # The four addresses a domain of one's own is pointed at. Their
+  # neighbours serve other things of GitHub's.
+  { where = "reverse-dns", pattern = '^cdn-185-199-1(?:08|09|10|11)-153\.github\.com$', weight = 0.9 },
 ]
 
 [[tech]]
@@ -37,7 +58,10 @@ signals = [
   { where = "header", name = "x-azure-ref", weight = 0.95 },
   { where = "header", name = "x-msedge-ref", weight = 0.8 },
   { where = "cookie", pattern = '^ARRAffinity(?:SameSite)?$', weight = 0.95 },
-  { where = "certificate-issuer", pattern = '\bMicrosoft Azure\b', weight = 0.85 },
+  # Microsoft's own authorities, under the names they have had, issue for
+  # what Microsoft hosts.
+  { where = "certificate-issuer", pattern = '\bMicrosoft Azure\b|\bO=Microsoft Corporation\b', weight = 0.85 },
+  { where = "host", pattern = '\.(?:azurewebsites|azurefd|azureedge|azure-api|azurestaticapps|trafficmanager|cloudapp|core\.windows)\.net$|\.cloudapp\.azure\.com$|\.azurecontainerapps\.io$', weight = 0.95 },
 ]
 
 [[tech]]
@@ -58,6 +82,9 @@ signals = [
   { where = "error-page", pattern = '^\s*\{"message":\s*"Missing Authentication Token"\}\s*$', weight = 0.9 },
   { where = "error-page", pattern = '<Error><Code>\w+</Code><Message>[^<]*</Message>(?:<\w+>[^<]*</\w+>)*<RequestId>[^<]+</RequestId><HostId>[^<]+</HostId></Error>', weight = 0.7 },
   { where = "error-page", pattern = '<li>Code: \w+</li>\s*<li>Message: [^<]*</li>(?:\s*<li>[^<]*</li>)*?\s*<li>RequestId: ', weight = 0.8 },
+  # Load balancers, buckets and gateways, each named by its region.
+  { where = "host", pattern = '\.amazonaws\.com$|\.elasticbeanstalk\.com$|\.amplifyapp\.com$|\.awsapprunner\.com$|\.awsglobalaccelerator\.com$|\.on\.aws$', weight = 0.95 },
+  { where = "reverse-dns", pattern = '\.amazonaws\.com$|\.awsglobalaccelerator\.com$', weight = 0.9 },
 ]
 
 [[tech]]
@@ -69,16 +96,27 @@ signals = [
   { where = "header", name = "via", pattern = '^1\.1 google$', weight = 0.9 },
   # Google's own page for what is not there, on whatever it hosts.
   { where = "error-page", pattern = '<title>Error \d{3} \([^)]+\)!!1</title>', weight = 0.6 },
+  { where = "host", pattern = '\.appspot\.com$|\.run\.app$|\.cloudfunctions\.net$|\.web\.app$|\.firebaseapp\.com$|(?:^|\.)storage\.googleapis\.com$', weight = 0.95 },
+  # Where a domain of one's own is pointed for App Engine and Cloud Run,
+  # and for Google's site builders as well.
+  { where = "host", pattern = '^ghs\.googlehosted\.com$', weight = 0.7 },
+  # The addresses it lends to its customers. Google's own are named
+  # otherwise.
+  { where = "reverse-dns", pattern = '\.bc\.googleusercontent\.com$', weight = 0.9 },
 ]
 
 [[tech]]
 name = "Heroku"
 category = "hosting"
+# Heroku runs on Amazon's servers, which shows in what their addresses are
+# called.
+excludes = ["AWS"]
 signals = [
   { where = "header", name = "via", pattern = '\bvegur\b|\bheroku-router\b', weight = 0.95 },
   { where = "header", name = "report-to", pattern = 'heroku-nel', weight = 0.95 },
   { where = "header", name = "nel", pattern = 'heroku-nel', weight = 0.95 },
   { where = "error-page", pattern = 'herokucdn\.com/error-pages/', weight = 0.95 },
+  { where = "host", pattern = '\.herokuapp\.com$|\.herokudns\.com$|\.herokussl\.com$', weight = 0.95 },
 ]
 
 [[tech]]
@@ -88,6 +126,8 @@ signals = [
   { where = "header", name = "fly-request-id", weight = 0.99 },
   { where = "header", name = "server", pattern = '^Fly/', weight = 0.99 },
   { where = "header", name = "via", pattern = '\bfly\.io\b', weight = 0.95 },
+  { where = "host", pattern = '\.fly\.dev$', weight = 0.95 },
+  { where = "reverse-dns", pattern = '\.flyio\.net$', weight = 0.9 },
 ]
 
 [[tech]]
@@ -96,4 +136,101 @@ category = "hosting"
 signals = [
   { where = "header", name = "x-render-origin-server", weight = 0.99 },
   { where = "header", name = "rndr-id", weight = 0.99 },
+  { where = "host", pattern = '\.onrender\.com$', weight = 0.95 },
+  { where = "reverse-dns", pattern = '\.render\.com$', weight = 0.9 },
+]
+
+[[tech]]
+name = "Railway"
+category = "hosting"
+signals = [
+  { where = "header", name = "x-railway-request-id", weight = 0.99 },
+  { where = "header", name = "x-railway-edge", weight = 0.99 },
+  { where = "header", name = "server", pattern = '^railway', weight = 0.99 },
+  { where = "host", pattern = '\.railway\.app$', weight = 0.95 },
+]
+
+[[tech]]
+name = "Cloudflare Pages"
+category = "hosting"
+implies = ["Cloudflare"]
+signals = [
+  { where = "host", pattern = '\.pages\.dev$', weight = 0.95 },
+]
+
+[[tech]]
+name = "Cloudflare Workers"
+category = "hosting"
+implies = ["Cloudflare"]
+signals = [
+  { where = "host", pattern = '\.workers\.dev$', weight = 0.95 },
+]
+
+[[tech]]
+name = "GitLab Pages"
+category = "hosting"
+signals = [
+  { where = "host", pattern = '(?:^|\.)gitlab\.io$', weight = 0.95 },
+]
+
+[[tech]]
+name = "Read the Docs"
+category = "hosting"
+signals = [
+  { where = "header", name = "x-rtd-project", weight = 0.99 },
+  { where = "header", name = "x-rtd-domain", weight = 0.99 },
+  { where = "host", pattern = '(?:^|\.)readthedocs\.io$|\.readthedocs-hosted\.com$|\.rtfd\.io$', weight = 0.95 },
+]
+
+# Companies that rent out servers. A server says nothing of whose it is, so
+# these show only in what its address is called, and less surely in the name
+# servers that come with the server.
+
+[[tech]]
+name = "DigitalOcean"
+category = "hosting"
+signals = [
+  { where = "host", pattern = '\.ondigitalocean\.app$|\.digitaloceanspaces\.com$', weight = 0.95 },
+  { where = "name-server", pattern = '^ns[1-3]\.digitalocean\.com$', weight = 0.6 },
+]
+
+[[tech]]
+name = "Hetzner"
+category = "hosting"
+signals = [
+  { where = "reverse-dns", pattern = '\.your-server\.de$', weight = 0.9 },
+  { where = "name-server", pattern = '\.ns\.hetzner\.(?:com|de)$|^ns1\.first-ns\.de$|^robotns[23]\.second-ns\.(?:de|com)$', weight = 0.6 },
+]
+
+[[tech]]
+name = "OVH"
+category = "hosting"
+signals = [
+  # A server's name under the block its address is in, such as
+  # ns510761.ip-198-27-80.net, or one under OVH's own domains.
+  { where = "reverse-dns", pattern = '\.ip-\d+-\d+-\d+\.(?:eu|net|us)$|\.ovh\.(?:net|ca|us)$', weight = 0.9 },
+  { where = "name-server", pattern = '^(?:dns|ns)\d+\.ovh\.(?:net|ca)$', weight = 0.5 },
+]
+
+[[tech]]
+name = "Linode"
+category = "hosting"
+signals = [
+  { where = "reverse-dns", pattern = '\.ip\.linodeusercontent\.com$|\.members\.linode\.com$', weight = 0.9 },
+  { where = "name-server", pattern = '^ns[1-5]\.linode\.com$', weight = 0.6 },
+]
+
+[[tech]]
+name = "Vultr"
+category = "hosting"
+signals = [
+  { where = "reverse-dns", pattern = '\.vultrusercontent\.com$', weight = 0.9 },
+  { where = "name-server", pattern = '^ns[12]\.vultr\.com$', weight = 0.6 },
+]
+
+[[tech]]
+name = "Scaleway"
+category = "hosting"
+signals = [
+  { where = "reverse-dns", pattern = '\.rev\.poneytelecom\.eu$|\.scw\.cloud$', weight = 0.9 },
 ]

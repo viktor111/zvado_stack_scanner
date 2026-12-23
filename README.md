@@ -54,6 +54,7 @@ zss example.com -m 0                       # include the unlikely guesses
 zss example.com --no-scripts               # one request: the page and nothing else
 zss example.com --follow-apis              # also look at the API hosts its code calls
 zss example.com --deep                     # also see how it answers for a page that is not there
+zss example.com --no-dns                   # leave the DNS out of it
 zss localhost:3000                         # a site on your own machine
 zss staging.internal --insecure            # certificate cannot be verified
 zss example.com --rules my-rules.toml      # with rules of your own
@@ -80,6 +81,7 @@ a comment.
 | `--follow-apis` | | Also visit the API hosts that the site's code calls (see [API hosts](#api-hosts)) |
 | `--follow-limit <N>` | 3 | Most API hosts followed from one site; needs `--follow-apis` |
 | `--deep` | | Also ask the site for pages that are not there, and read how it refuses (see [Missing pages](#missing-pages)) |
+| `--no-dns` | | Do not ask the DNS about the hosts that are visited (see [Names and addresses](#names-and-addresses)) |
 | `--allow-private` | | Let a public site lead the scan to private addresses (see [Private addresses](#private-addresses)) |
 | `-A, --user-agent <STRING>` | `zss/<version>` | What to send as the User-Agent header |
 | `--rules <PATH>` | | Read more rules from a TOML file (see [Rules](#rules)); may be given more than once |
@@ -94,7 +96,8 @@ a comment.
 redirects, and then the scripts the page loads. It asks for nothing else, and
 it runs nothing it downloads. With `--follow-apis` it also requests the front
 page of the API hosts that the site's code calls, and with `--deep` a page
-that is not there, to see the error page. From the responses it reads:
+that is not there, to see the error page. It also asks the DNS what it says
+of the host, which takes nothing from the site. From all that it reads:
 
 | Source | Examples |
 |---|---|
@@ -104,8 +107,11 @@ that is not there, to see the error page. From the responses it reads:
 | `<meta>` tags | `<meta name="generator" content="Hugo 0.121.1">` |
 | Addresses of scripts the page loads | `…/jquery-3.7.1.min.js`, `/build/assets/app-….js` |
 | The code of those scripts, and of scripts written into the page | `rendererPackageName:"react-dom"`, `/*! jQuery v3.7.1 \|`, `__vite__mapDeps` |
-| Issuer of the TLS certificate | certificates Amazon and Azure issue for their own services |
+| Issuer of the TLS certificate | certificates Amazon, Microsoft and Fastly issue for what they host |
 | An error page, when that is what came back | `<pre>Cannot GET /x</pre>`, `Whitelabel Error Page`, `{"detail":"Not Found"}` |
+| The host's name, and the names the DNS says it is an alias for | `my-app.vercel.app`, `shops.myshopify.com`, `d1a2b3.cloudfront.net` |
+| The name servers of the site's domain | `ns1.vercel-dns.com` |
+| What the DNS calls the address the page came from | `ec2-52-0-70-202.compute-1.amazonaws.com` |
 
 At most the first 2 MiB of a page are read.
 
@@ -254,6 +260,78 @@ Many sites answer a missing page with a page of their own design, or with the
 application itself, and then there is nothing more to see: the card shows the
 status, and no technology is added.
 
+### Names and addresses
+
+A site that says nothing of where it is kept still has to be found, and how
+it is found often tells. A platform hands out names under a domain of its
+own, and a site with a domain of its own is made an alias for one of them:
+
+```
+$ zss fastapi.tiangolo.com --explain
+╭─ fastapi.tiangolo.com ───────────────────────────────────────────── 3 found ─╮
+│ Page      https://fastapi.tiangolo.com/                                      │
+│           200 OK, 5 scripts read                                             │
+│ Generator Zensical 0.0.67   ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                        │
+│             meta generator: zensical-0.0.67                                  │
+│ Hosting   Cloudflare Pages  ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇░  95%                        │
+│             host is an alias for fastapitiangolo.pages.dev                   │
+│ CDN       Cloudflare        ▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇▇  99%                        │
+│             header cf-ray: a6ea4b4e6ff1ff42-HEL                              │
+│             header server: cloudflare                                        │
+│             implied by Cloudflare Pages                                      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
+
+The headers say Cloudflare, as they do for a great many sites. That this one
+is published to Cloudflare Pages shows only in the name behind its own.
+
+Three things are asked about the host that sent the page:
+
+- **What it is an alias for**: its `CNAME` record, that name's, and so on, up
+  to 8 names. This is where a hosting platform, a CDN or a site builder
+  shows: `cname.vercel-dns.com`, `…cloudfront.net`, `shops.myshopify.com`.
+- **What its address is called**: the `PTR` record of the address the page
+  came from. Clouds and companies that rent out servers name their addresses,
+  so a site on a server of its own, which sends nothing but `Server: nginx`,
+  shows as `address is named ns3010315.ip-141-94-75.eu` (OVH) or
+  `ec2-52-0-70-202.compute-1.amazonaws.com` (AWS).
+- **Whose name servers answer for its domain**: the `NS` records of the name
+  that was registered, which for `www.site.co.uk` is `site.co.uk`.
+
+With `--follow-apis`, the first two are asked about each host that is
+followed as well.
+
+- The questions go to the name servers your machine is set up to use, the
+  ones that were asked for the site's address a moment before. Nothing is
+  sent to the site.
+- Name servers tell least. Many a site has its DNS kept by one company and
+  its pages by another, so the name servers of Cloudflare, Amazon, Azure and
+  Google count for nothing: they answer for sites kept anywhere. Only the
+  ones that come with the hosting are in the rules, and most of those are
+  worth 50 to 60%.
+- All of it is one [kind](#confidence) of evidence: an alias, a name server
+  and an address that say Vercel have said it once. A header that says so
+  too adds to it.
+- The host's own name counts as well, with or without the DNS:
+  `something.github.io` is on GitHub Pages.
+- A platform on another's servers hides the other: Netlify and Heroku run on
+  Amazon's, which shows in what their addresses are called, and a site on
+  either is listed as that and not as AWS.
+- It costs no time to speak of. The questions are asked while the scripts are
+  read, and each has a few seconds of its own to be answered. A scan of the
+  139 sites zss is tried on took 21 seconds with them and 21 without.
+- A target given as an address, or by a name without a dot such as
+  `localhost`, has nothing asked about it, and a private address is not
+  asked what it is called.
+- When the name servers do not answer, a note says so and the scan is
+  otherwise as it would be. After three hosts in a row without any answer,
+  the rest are not asked about. An address without a name is no failure:
+  most have none.
+- When a proxy is configured through the environment (`HTTPS_PROXY` and the
+  like), the DNS is not asked at all. The proxy looks the names up, and no
+  name of a site leaves your machine any other way.
+- `--no-dns` leaves the DNS alone. The host's own name still counts.
+
 ### Private addresses
 
 A redirect says where to go next, and a page names the scripts to fetch and
@@ -359,6 +437,9 @@ Each signal says where to look, what for, and how much finding it is worth:
 | `code` | The code of a script the page loads, or of one written into the page |
 | `certificate-issuer` | The issuer of the server's certificate, as a distinguished name |
 | `error-page` | The body of a response with an error status (400 and above): the page itself when it is one, and with `--deep` the answers for missing pages |
+| `host` | The name of the host that sent the page, and each name the DNS says it is an alias for |
+| `name-server` | The name of a name server of the site's domain |
+| `reverse-dns` | A name the DNS gives the address the page came from |
 
 - `pattern` is a [regular expression](https://docs.rs/regex/latest/regex/#syntax)
   that has to match somewhere in the text. Case is ignored, except in `code`.
@@ -385,6 +466,14 @@ What makes a signal a good one:
   has written an error page for it: the wording and markup of its default.
   Short answers such as `{"detail":"Not Found"}` are common words, so match
   the whole body (`^\s*…\s*$`) and give them less weight.
+- `host`, `name-server` and `reverse-dns` are matched against one name at a
+  time, in lower case and without a final dot. Tie the pattern to the end of
+  the name and to the start of a label, as in `(?:^|\.)github\.io$`, or
+  `mygithub.io` and `github.io.example.com` match too. The three are one
+  kind of evidence between them, so the strongest of them counts.
+- A `name-server` signal is for name servers that come with the hosting and
+  with nothing else. Those of a company that keeps anybody's DNS say nothing
+  of where a site is.
 
 ### Rules of your own
 
@@ -430,7 +519,8 @@ against what you know.
   **including the cookies it set**, the page, the scripts that were read, and
   the certificate's details. With `--follow-apis` it holds the same for each
   host that was followed, and with `--deep` the answers for the missing
-  pages. Treat a snapshot of a private site like the site itself.
+  pages. It also holds what the DNS said, unless that was not asked. Treat a
+  snapshot of a private site like the site itself.
 - Most snapshots are under a megabyte. A site with large scripts comes to
   several, and the limits on what is read put the ceiling near 20 MiB.
 - The file is JSON and says which layout it is in (`"format": 1`). A snapshot
@@ -443,6 +533,9 @@ against what you know.
   and the missing pages that were asked for. It cannot ask for more, which is
   why `--follow-apis` and `--deep` are refused with `--replay`: to see the
   hosts of a site or its error pages, scan it with those options.
+- A replay goes by what the DNS said when the snapshot was taken. A snapshot
+  from before zss asked the DNS holds none of that and is read as before;
+  scan the site again to have it.
 - A replayed report is the report the scan gave, as long as the rules are the
   same: the certificate's `days_left`, for one, is as it was on the day of the
   scan.
@@ -617,8 +710,11 @@ exits with 2.
   is about; it is empty on the rows about the site itself.
 - **`json`**: an array with one object per target, holding everything the scan
   found: the addresses requested and reached, the status, how many scripts the
-  page lists and how many were read, every technology with its evidence, and
-  the certificate. With `--follow-apis`, `apis` is an array with the same for
+  page lists and how many were read, every technology with its evidence, the
+  certificate, and under `dns` what the DNS said: the `aliases`, the
+  `name_servers`, the names of the address (`reverse`), and in `failed` why
+  some of it is missing when it is; `dns` is `null` when nothing was asked.
+  With `--follow-apis`, `apis` is an array with the same for
   each host that was followed, and where the host is named (`named_in`);
   without it, `apis` is `null`. With `--deep`, `probes` lists the missing
   pages that were asked for, for the site and for each followed host: the
@@ -678,8 +774,16 @@ escaped as JSON requires.
 - Some sites answer anything that is not a browser with an error page or a
   challenge. The card shows the status; `--user-agent` sends a different
   identity.
+- Where a site is kept shows in the DNS only when whoever keeps it names
+  things after itself. A server whose address has no name, or one its tenant
+  chose, shows nothing, and neither does a platform that a site is pointed at
+  by address. A CDN in front hides what is behind it here as elsewhere: the
+  address and the alias are the CDN's.
+- What an address is called is up to whoever holds the address, and what a
+  host is an alias for is up to the site. Neither is checked against
+  anything.
 - Certificates are checked against the system's trust store.
-- About 85 technologies are known.
+- About 100 technologies are known.
 
 ## Development
 
@@ -688,7 +792,8 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The tests start local web servers and need no network access.
+The tests start local web servers, and a local name server for what is asked
+of the DNS, and need no network access.
 
 The built-in rules are the files in [`rules/`](rules). They are compiled into
 the binary, so a change to them takes a rebuild, and `cargo test` checks that

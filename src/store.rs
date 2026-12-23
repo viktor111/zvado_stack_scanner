@@ -224,6 +224,7 @@ fn tidy_probes(snapshot: &mut Snapshot) -> Result<(), String> {
             tidy(answer)?;
             answer.apis = None;
             answer.probes = None;
+            answer.dns = None;
         }
     }
     Ok(())
@@ -232,7 +233,7 @@ fn tidy_probes(snapshot: &mut Snapshot) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::snapshot::{Apis, Followed, ScriptCount};
+    use crate::snapshot::{Apis, Dns, Followed, ScriptCount};
     use crate::testing::{Scratch, certificate, page, probe, script, snapshot};
 
     fn target(input: &str) -> Target {
@@ -312,7 +313,17 @@ mod tests {
             && let Outcome::Answered(answer) = &mut apis.followed[0].outcome
         {
             answer.probes = Some(vec![probe(None, 404, &[], r#"{"detail":"Not Found"}"#)]);
+            answer.dns = Some(Dns {
+                aliases: vec!["backend.cloud.test".into()],
+                ..Dns::default()
+            });
         }
+        visit.dns = Some(Dns {
+            aliases: vec!["site.platform.test".into(), "edge.network.test".into()],
+            name_servers: vec!["ns1.keeper.test".into(), "ns2.keeper.test".into()],
+            reverse: vec!["7.8.9.34.bc.cloud.test".into()],
+            failed: Some("no name server answered in time".into()),
+        });
         visit
     }
 
@@ -614,8 +625,10 @@ mod tests {
             ]
         );
         // Like a snapshot saved before hosts could be followed, it says
-        // nothing of them.
+        // nothing of them, and like one saved before the DNS was asked,
+        // nothing of that.
         assert_eq!(read.apis, None);
+        assert_eq!(read.dns, None);
     }
 
     #[test]

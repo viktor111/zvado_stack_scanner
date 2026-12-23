@@ -1,6 +1,7 @@
 //! Visiting a target and recording what the server showed along the way.
 
 use std::error::Error;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -8,17 +9,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::tls::TlsInfo;
-use reqwest::{Client, Response, Url};
+use reqwest::{Client, ClientBuilder, Response, Url};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
 use crate::apis;
 use crate::cert::CertInfo;
+use crate::dns::Lookups;
 use crate::guard::{self, PublicOnly};
 use crate::page::Page;
 use crate::probe::{self, Place};
-use crate::snapshot::{Apis, Followed, Hop, Outcome, Probe, Script, ScriptCount, Snapshot};
+use crate::snapshot::{Apis, Dns, Followed, Hop, Outcome, Probe, Script, ScriptCount, Snapshot};
 use crate::target::Target;
 
 /// Most redirects followed on the way to a page.
@@ -67,6 +69,8 @@ pub struct Options {
     pub follow_apis: Option<usize>,
     /// Ask for pages that are not there, to see how the server refuses.
     pub deep: bool,
+    /// Ask the DNS what it says of the hosts that are visited.
+    pub dns: bool,
 }
 
 /// Why a target could not be visited.
@@ -89,6 +93,8 @@ pub struct Fetcher {
     scripts: bool,
     follow_apis: Option<usize>,
     deep: bool,
+    /// What the DNS is asked through, when it is asked.
+    lookups: Option<Arc<Lookups>>,
 }
 
 /// How one target is visited.
@@ -100,6 +106,7 @@ struct Visit {
     deadline: Instant,
     /// What the deadline was set from, for saying so when it passes.
     timeout: Duration,
+    lookups: Option<Arc<Lookups>>,
 }
 
 impl Fetcher {
@@ -122,12 +129,17 @@ impl Fetcher {
             scripts: options.scripts,
             follow_apis: options.follow_apis,
             deep: options.deep,
+            // Behind a proxy it is the proxy that looks names up, and no
+            // name of a site leaves this machine any other way. Nor would
+            // the address a response came from be the site's.
+            lookups: (options.dns && !(proxies && proxied())).then(|| Arc::new(Lookups::system())),
         })
     }
 
     /// Requests the target's page, following redirects, then the scripts the
     /// page loads, and then the API hosts that the page and its scripts name
-    /// and the pages that are not there, as far as each was asked for.
+    /// and the pages that are not there, as far as each was asked for. The
+    /// DNS is asked about the host meanwhile.
     pub async fn fetch(&self, target: &Target) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + self.timeout;
         // A target on a private address is the user's own choice, and so is
@@ -159,13 +171,27 @@ impl Fetcher {
             guarded,
             deadline,
             timeout: self.timeout,
+            lookups: self.lookups.clone(),
         };
 
-        let mut snapshot = load(&visit, target.url.clone(), MAX_BODY, Redirects::Anywhere).await?;
+        let page = load(&visit, target.url.clone(), MAX_BODY, Redirects::Anywhere).await?;
+        // The DNS has nothing to wait for but the page, and what is read
+        // next does not wait for the DNS.
+        let asked = Asked::of(&page);
+        let (dns, mut snapshot) = tokio::join!(
+            asked.answer(&visit, true),
+            self.read_on(&visit, target, page)
+        );
+        snapshot.dns = dns;
+        Ok(snapshot)
+    }
+
+    /// Reads what `snapshot`, which holds a page, leads to.
+    async fn read_on(&self, visit: &Visit, target: &Target, mut snapshot: Snapshot) -> Snapshot {
         if self.scripts {
             // The address came from a URL, so it is one.
             let page_url = Url::parse(&snapshot.page().url).unwrap_or_else(|_| target.url.clone());
-            let (scripts, count) = fetch_scripts(&visit, &page_url, &snapshot.body).await;
+            let (scripts, count) = fetch_scripts(visit, &page_url, &snapshot.body).await;
             snapshot.scripts = scripts;
             snapshot.script_count = Some(count);
         }
@@ -174,7 +200,7 @@ impl Fetcher {
         let (apis, probes) = tokio::join!(
             async {
                 match self.follow_apis {
-                    Some(limit) => Some(follow_apis(&visit, &snapshot, limit, self.deep).await),
+                    Some(limit) => Some(follow_apis(visit, &snapshot, limit, self.deep).await),
                     None => None,
                 }
             },
@@ -182,7 +208,7 @@ impl Fetcher {
                 match (self.deep, Url::parse(&snapshot.page().url)) {
                     (true, Ok(page_url)) => {
                         let places = probe::places(&page_url, &snapshot.body, &snapshot.scripts);
-                        Some(ask_all(&visit, places).await)
+                        Some(ask_all(visit, places).await)
                     }
                     _ => None,
                 }
@@ -190,7 +216,44 @@ impl Fetcher {
         );
         snapshot.apis = apis;
         snapshot.probes = probes;
-        Ok(snapshot)
+        snapshot
+    }
+}
+
+/// What the DNS is asked about the host that sent a page.
+struct Asked {
+    /// The host's name, when it has one.
+    host: Option<String>,
+    /// The address the page came from.
+    address: Option<IpAddr>,
+}
+
+impl Asked {
+    fn of(page: &Snapshot) -> Self {
+        let page = page.page();
+        let host = Url::parse(&page.url)
+            .ok()
+            .and_then(|url| url.domain().map(str::to_string));
+        let address = page
+            .address
+            .as_deref()
+            .and_then(|address| address.parse::<SocketAddr>().ok())
+            .map(|address| address.ip());
+        Asked { host, address }
+    }
+
+    /// What the DNS says, when it is asked and there is something to ask.
+    /// The domain's name servers are asked for with `name_servers`.
+    async fn answer(self, visit: &Visit, name_servers: bool) -> Option<Dns> {
+        let lookups = visit.lookups.as_ref()?;
+        let records = lookups.records(self.host.as_deref(), self.address, name_servers);
+        match timeout_at(visit.deadline, records).await {
+            Ok(dns) => dns,
+            Err(_) => Some(Dns {
+                failed: Some("no name server answered in time".to_string()),
+                ..Dns::default()
+            }),
+        }
     }
 }
 
@@ -284,6 +347,7 @@ async fn load(
         script_count: None,
         apis: None,
         probes: None,
+        dns: None,
     })
 }
 
@@ -350,13 +414,23 @@ async fn follow_apis(visit: &Visit, snapshot: &Snapshot, limit: usize, deep: boo
                 )
                 .await
             };
-            if deep && let Ok(answer) = &mut outcome {
-                // Where the host answered, which may be over another scheme
-                // than the one it was named with.
-                let place = Url::parse(&answer.page().url)
-                    .ok()
-                    .and_then(|host| probe::place(&host));
-                answer.probes = Some(ask_all(&visit, place.into_iter().collect()).await);
+            if let Ok(answer) = &mut outcome {
+                // The host is in the domain the page is in, whose name
+                // servers the page's own record tells.
+                let asked = Asked::of(answer);
+                let (dns, probes) = tokio::join!(asked.answer(&visit, false), async {
+                    if !deep {
+                        return None;
+                    }
+                    // Where the host answered, which may be over another
+                    // scheme than the one it was named with.
+                    let place = Url::parse(&answer.page().url)
+                        .ok()
+                        .and_then(|host| probe::place(&host));
+                    Some(ask_all(&visit, place.into_iter().collect()).await)
+                });
+                answer.dns = dns;
+                answer.probes = probes;
             }
             (index, candidate, outcome)
         });
@@ -406,6 +480,11 @@ fn timed_out(timeout: Duration) -> Failure {
 }
 
 fn client(options: &Options, public_only: bool, proxies: bool) -> reqwest::Result<Client> {
+    builder(options, public_only, proxies).build()
+}
+
+/// The makings of an HTTP client that visits as `options` say.
+fn builder(options: &Options, public_only: bool, proxies: bool) -> ClientBuilder {
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -428,7 +507,7 @@ fn client(options: &Options, public_only: bool, proxies: bool) -> reqwest::Resul
     if public_only && !(proxies && proxied()) {
         builder = builder.dns_resolver(PublicOnly);
     }
-    builder.build()
+    builder
 }
 
 /// Whether the environment tells HTTP clients to go through a proxy.
@@ -687,7 +766,7 @@ mod tests {
     use tokio_rustls::TlsAcceptor;
 
     use super::*;
-    use crate::testing::{read_request, response, serve, target};
+    use crate::testing::{NameServer, name_server, read_request, response, serve, target};
 
     fn options(timeout: Duration) -> Options {
         Options {
@@ -698,6 +777,7 @@ mod tests {
             allow_private: false,
             follow_apis: None,
             deep: false,
+            dns: false,
         }
     }
 
@@ -1401,6 +1481,7 @@ mod tests {
             guarded: true,
             deadline: Instant::now() + Duration::from_secs(5),
             timeout: Duration::from_secs(5),
+            lookups: None,
         };
         let budget = AtomicUsize::new(MAX_SCRIPTS_TOTAL);
 
@@ -1743,6 +1824,7 @@ mod tests {
             guarded,
             deadline: Instant::now() + Duration::from_secs(5),
             timeout: Duration::from_secs(5),
+            lookups: None,
         };
 
         let guarded = visit(fetcher.public_only.clone().unwrap(), true);
@@ -2217,5 +2299,308 @@ mod tests {
         assert_eq!(grant(4), 4);
         assert_eq!(grant(4), 2);
         assert_eq!(grant(4), 0);
+    }
+
+    // What the DNS is asked.
+
+    /// A fetcher for a site whose hosts are all this machine, whatever the
+    /// DNS would make of their names, and that asks `dns` about them,
+    /// waiting `patience` for each answer.
+    fn fetcher_among(
+        options: Options,
+        hosts: &[&str],
+        dns: &NameServer,
+        patience: Duration,
+    ) -> Fetcher {
+        // The site is on a private address, which is the test's own choice.
+        let options = Options {
+            allow_private: true,
+            ..options
+        };
+        let mut client = builder(&options, false, false);
+        for host in hosts {
+            client = client.resolve(host, SocketAddr::from(([127, 0, 0, 1], 0)));
+        }
+        let mut fetcher = fetcher_with(options);
+        fetcher.open = client.build().unwrap();
+        fetcher.lookups = Some(Arc::new(Lookups::at(dns.address, patience)));
+        fetcher
+    }
+
+    fn named_target(host: &str, port: u16) -> Target {
+        Target::parse(&format!("http://{host}:{port}/")).unwrap()
+    }
+
+    /// The host a request is for, without its port.
+    fn host(request: &str) -> &str {
+        request
+            .lines()
+            .find_map(|line| line.strip_prefix("host: ").or(line.strip_prefix("Host: ")))
+            .and_then(|host| host.split(':').next())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn the_dns_is_asked_about_the_host_that_sent_the_page() {
+        let port = serve(|_| response("200 OK", &[], "<p>hello</p>")).await;
+        let dns = name_server(&[
+            ("www.site.test", "CNAME", "site.platform.test."),
+            ("site.test", "NS", "ns1.keeper.test."),
+            ("site.test", "NS", "ns2.keeper.test."),
+        ])
+        .await;
+        let fetcher = fetcher_among(
+            options(Duration::from_secs(5)),
+            &["www.site.test"],
+            &dns,
+            Duration::from_secs(3),
+        );
+
+        let visit = fetcher
+            .fetch(&named_target("www.site.test", port))
+            .await
+            .unwrap();
+
+        assert_eq!(visit.body, "<p>hello</p>");
+        assert_eq!(
+            visit.dns,
+            Some(Dns {
+                aliases: vec!["site.platform.test".into()],
+                name_servers: vec!["ns1.keeper.test".into(), "ns2.keeper.test".into()],
+                reverse: Vec::new(),
+                failed: None,
+            })
+        );
+        // The page came from this machine, whose address the DNS has no
+        // name for, so that was not asked.
+        assert_eq!(
+            dns.asked(),
+            [
+                "CNAME site.platform.test",
+                "CNAME www.site.test",
+                "NS site.test"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_host_a_redirect_leads_to_is_the_one_asked_about() {
+        let port = serve(|request| match host(request) {
+            "site.test" => {
+                let port = request.split("site.test:").nth(1).unwrap_or_default();
+                let port: String = port.chars().take_while(char::is_ascii_digit).collect();
+                let location = format!("http://www.site.test:{port}/");
+                response("301 Moved Permanently", &[("Location", &location)], "")
+            }
+            _ => response("200 OK", &[], "<p>hello</p>"),
+        })
+        .await;
+        let dns = name_server(&[("www.site.test", "CNAME", "site.platform.test.")]).await;
+        let fetcher = fetcher_among(
+            options(Duration::from_secs(5)),
+            &["site.test", "www.site.test"],
+            &dns,
+            Duration::from_secs(3),
+        );
+
+        let visit = fetcher
+            .fetch(&named_target("site.test", port))
+            .await
+            .unwrap();
+
+        assert_eq!(visit.hops.len(), 2);
+        assert_eq!(visit.dns.unwrap().aliases, ["site.platform.test"]);
+        assert!(!dns.asked().contains(&"CNAME site.test".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_followed_host_is_asked_about_as_well() {
+        let port = serve(|request| match host(request) {
+            "api.site.test" => response("404 Not Found", &[("X-Powered-By", "Express")], "{}"),
+            _ => {
+                let port = request.split("www.site.test:").nth(1).unwrap_or_default();
+                let port: String = port.chars().take_while(char::is_ascii_digit).collect();
+                let page =
+                    format!(r#"<script>fetch("http://api.site.test:{port}/v1/items")</script>"#);
+                response("200 OK", &[], &page)
+            }
+        })
+        .await;
+        let dns = name_server(&[
+            ("www.site.test", "CNAME", "site.platform.test."),
+            ("api.site.test", "CNAME", "backend.cloud.test."),
+            ("site.test", "NS", "ns1.keeper.test."),
+        ])
+        .await;
+        let fetcher = fetcher_among(
+            Options {
+                follow_apis: Some(3),
+                ..options(Duration::from_secs(5))
+            },
+            &["www.site.test", "api.site.test"],
+            &dns,
+            Duration::from_secs(3),
+        );
+
+        let visit = fetcher
+            .fetch(&named_target("www.site.test", port))
+            .await
+            .unwrap();
+
+        let apis = visit.apis.unwrap();
+        assert_eq!(apis.followed.len(), 1, "{apis:?}");
+        let Outcome::Answered(api) = &apis.followed[0].outcome else {
+            panic!("the API host did not answer: {:?}", apis.followed[0]);
+        };
+        // The host is in the domain of the page, whose name servers the
+        // page's own record tells, and which are asked for once.
+        assert_eq!(
+            api.dns,
+            Some(Dns {
+                aliases: vec!["backend.cloud.test".into()],
+                ..Dns::default()
+            })
+        );
+        assert_eq!(visit.dns.unwrap().name_servers, ["ns1.keeper.test"]);
+        let asked = dns.asked();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|asked| asked.starts_with("NS "))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_site_at_an_address_has_nothing_asked_about_it() {
+        let port = serve(|_| response("200 OK", &[], "<p>hello</p>")).await;
+        let dns = name_server(&[]).await;
+        let fetcher = fetcher_among(
+            options(Duration::from_secs(5)),
+            &[],
+            &dns,
+            Duration::from_secs(3),
+        );
+
+        let visit = fetcher.fetch(&target(port, "/")).await.unwrap();
+
+        assert_eq!(visit.dns, None);
+        assert_eq!(dns.asked(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_dns_that_stays_silent_costs_the_page_nothing_but_the_wait() {
+        let port = serve(|_| response("200 OK", &[("Server", "nginx")], "<p>hello</p>")).await;
+        let dns =
+            name_server(&[("www.site.test", "SILENT", ""), ("site.test", "SILENT", "")]).await;
+        let fetcher = fetcher_among(
+            options(Duration::from_secs(5)),
+            &["www.site.test"],
+            &dns,
+            Duration::from_millis(150),
+        );
+
+        let started = Instant::now();
+        let visit = fetcher
+            .fetch(&named_target("www.site.test", port))
+            .await
+            .unwrap();
+
+        assert_eq!(visit.body, "<p>hello</p>");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            visit.dns,
+            Some(Dns {
+                failed: Some("no name server answered in time".into()),
+                ..Dns::default()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dns_gets_no_more_time_than_the_visit_has() {
+        let port = serve(|_| response("200 OK", &[], "<p>hello</p>")).await;
+        let dns = name_server(&[("www.site.test", "SILENT", "")]).await;
+        // The name servers would be waited for much longer than the visit
+        // may take.
+        let fetcher = fetcher_among(
+            options(Duration::from_millis(400)),
+            &["www.site.test"],
+            &dns,
+            Duration::from_secs(30),
+        );
+
+        let started = Instant::now();
+        let visit = fetcher
+            .fetch(&named_target("www.site.test", port))
+            .await
+            .unwrap();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(visit.body, "<p>hello</p>");
+        assert_eq!(
+            visit.dns.unwrap().failed.as_deref(),
+            Some("no name server answered in time")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dns_is_asked_only_when_that_is_wanted() {
+        let asking = |dns| {
+            fetcher_with(Options {
+                dns,
+                ..options(Duration::from_secs(5))
+            })
+        };
+        assert!(asking(true).lookups.is_some());
+        assert!(asking(false).lookups.is_none());
+
+        let port = serve(|_| response("200 OK", &[], "<p>hello</p>")).await;
+        let visit = asking(false).fetch(&target(port, "/")).await.unwrap();
+        assert_eq!(visit.dns, None);
+    }
+
+    #[test]
+    fn the_dns_is_asked_about_a_host_by_its_name_and_its_address() {
+        let mut page = crate::testing::snapshot(&[], "");
+        page.hops[0].url = "https://WWW.Site.test:8443/shop".into();
+        page.hops[0].address = Some("34.9.8.7:8443".into());
+
+        let asked = Asked::of(&page);
+        assert_eq!(asked.host.as_deref(), Some("www.site.test"));
+        assert_eq!(asked.address, Some("34.9.8.7".parse().unwrap()));
+
+        // A site at an address has no name to ask about.
+        page.hops[0].url = "https://[2001:db8::7]/".into();
+        page.hops[0].address = Some("[2001:db8::7]:443".into());
+        let asked = Asked::of(&page);
+        assert_eq!(asked.host, None);
+        assert_eq!(asked.address, Some("2001:db8::7".parse().unwrap()));
+    }
+
+    #[test]
+    fn behind_a_proxy_the_dns_is_left_to_the_proxy() {
+        let asking = |proxies| {
+            let options = Options {
+                dns: true,
+                ..options(Duration::from_secs(5))
+            };
+            Fetcher::build(options, proxies).unwrap().lookups.is_some()
+        };
+        // Whatever the environment of the tests says, a fetcher that goes
+        // past any proxy asks the DNS itself.
+        assert!(asking(false));
+        // One that goes by the environment asks only where no proxy is
+        // named there.
+        assert_eq!(asking(true), !proxied());
     }
 }

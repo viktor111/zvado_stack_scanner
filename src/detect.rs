@@ -2,10 +2,11 @@
 //! points to, and how strongly.
 
 use serde::Serialize;
+use url::{Host, Url};
 
 use crate::page::Page;
 use crate::rules::{Category, Rules, Signal, Source};
-use crate::snapshot::{Outcome, Probe, Script, Snapshot};
+use crate::snapshot::{Dns, Outcome, Probe, Script, Snapshot};
 use crate::text;
 
 /// Most confidence any amount of evidence adds up to. Everything here is
@@ -39,7 +40,7 @@ pub struct Detection {
 /// in three headers), so only the strongest counts. Matches of different
 /// kinds were produced by different parts of the site and corroborate each
 /// other.
-const KINDS: usize = 8;
+const KINDS: usize = 9;
 
 /// The kind that code is.
 const CODE: usize = 5;
@@ -54,6 +55,10 @@ fn kind(source: &Source) -> usize {
         Source::ScriptBody => CODE,
         Source::CertIssuer => 6,
         Source::ErrorPage => 7,
+        // How a host is named, whose name servers answer for it and what
+        // its address is called all come of the one choice of where to
+        // keep the site.
+        Source::Host | Source::NameServer | Source::ReverseDns => 8,
     }
 }
 
@@ -198,6 +203,9 @@ struct Facts<'a> {
     /// The scripts that were fetched.
     scripts: &'a [Script],
     issuer: Option<&'a str>,
+    /// The name of the host that sent the page, when it has one.
+    host: Option<String>,
+    dns: Option<&'a Dns>,
 }
 
 impl<'a> Facts<'a> {
@@ -243,6 +251,8 @@ impl<'a> Facts<'a> {
                 .certificate
                 .as_ref()
                 .map(|certificate| certificate.issuer.as_str()),
+            host: host_name(&snapshot.page().url),
+            dns: snapshot.dns.as_ref(),
         }
     }
 
@@ -337,8 +347,35 @@ impl<'a> Facts<'a> {
                     });
                 }
             }
+            Source::Host => {
+                if let Some(host) = &self.host {
+                    consider(host, &|_| format!("host {}", quote(host)));
+                }
+                for alias in self.dns.into_iter().flat_map(|dns| &dns.aliases) {
+                    consider(alias, &|_| format!("host is an alias for {}", quote(alias)));
+                }
+            }
+            Source::NameServer => {
+                for server in self.dns.into_iter().flat_map(|dns| &dns.name_servers) {
+                    consider(server, &|_| format!("name server {}", quote(server)));
+                }
+            }
+            Source::ReverseDns => {
+                for name in self.dns.into_iter().flat_map(|dns| &dns.reverse) {
+                    consider(name, &|_| format!("address is named {}", quote(name)));
+                }
+            }
         }
         found
+    }
+}
+
+/// The name of the host in `address`, in lower case. `None` when the address
+/// gives a number in place of a name.
+fn host_name(address: &str) -> Option<String> {
+    match Url::parse(address).ok()?.host()? {
+        Host::Domain(name) => Some(name.trim_end_matches('.').to_lowercase()),
+        _ => None,
     }
 }
 
@@ -998,8 +1035,47 @@ mod tests {
         );
     }
 
-    /// What is detected on a page whose scripts, by address and code, are
-    /// `scripts`.
+    #[test]
+    fn certificates_from_a_platforms_own_authority_point_to_it() {
+        let cases = [
+            // Fastly's authority.
+            (
+                "C=US, O=Certainly, CN=Certainly Intermediate R1",
+                "Fastly",
+                90,
+            ),
+            // Microsoft's, under the names it has had.
+            (
+                "C=US, O=Microsoft Corporation, CN=Microsoft Azure RSA TLS Issuing CA 04",
+                "Azure",
+                85,
+            ),
+            (
+                "C=US, O=Microsoft Corporation, CN=Microsoft TLS G2 RSA CA OCSP 04",
+                "Azure",
+                85,
+            ),
+        ];
+        for (issuer, platform, confidence) in cases {
+            let mut visit = snapshot(&[("content-type", "text/html")], "");
+            visit.certificate = Some(crate::testing::certificate(issuer));
+            let detections = detect(&Rules::built_in(), &visit);
+            assert_eq!(names(&detections), [platform], "{issuer}");
+            assert_eq!(detections[0].confidence, confidence, "{issuer}");
+        }
+
+        // An authority that issues for anybody says nothing.
+        for issuer in [
+            "C=US, O=Let's Encrypt, CN=R11",
+            "C=US, O=Google Trust Services, CN=WE1",
+            "C=US, O=DigiCert Inc, CN=DigiCert Global G2 TLS RSA SHA256 2020 CA1",
+        ] {
+            let mut visit = snapshot(&[("content-type", "text/html")], "");
+            visit.certificate = Some(crate::testing::certificate(issuer));
+            assert!(detect(&Rules::built_in(), &visit).is_empty(), "{issuer}");
+        }
+    }
+
     /// What `body` shows when it comes with the status `status`.
     fn answered(status: u16, body: &str) -> Vec<Detection> {
         let mut visit = snapshot(&[("content-type", "text/html")], body);
@@ -1773,6 +1849,506 @@ mod tests {
             }
         }
         assert_eq!(names(&detections), ["React"]);
+    }
+
+    // What the names of a host and of its address say.
+
+    /// A platform that shows in each thing the DNS says, and in a header.
+    static PLACES: LazyLock<Rules> = LazyLock::new(|| {
+        rules(
+            r#"
+            [[tech]]
+            name = "Platform"
+            category = "hosting"
+            signals = [
+              { where = "host", pattern = '\.platform\.test$', weight = 0.9 },
+              { where = "name-server", pattern = '\.platformdns\.test$', weight = 0.5 },
+              { where = "reverse-dns", pattern = '\.platform-servers\.test$', weight = 0.8 },
+              { where = "header", name = "x-platform", weight = 0.5 },
+            ]
+            "#,
+        )
+    });
+
+    /// A visit to `url`, of whose host the DNS says this.
+    fn named(url: &str, aliases: &[&str], name_servers: &[&str], reverse: &[&str]) -> Snapshot {
+        let owned = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let mut visit = snapshot(&[("content-type", "text/html")], "");
+        visit.hops[0].url = url.to_string();
+        visit.dns = Some(Dns {
+            aliases: owned(aliases),
+            name_servers: owned(name_servers),
+            reverse: owned(reverse),
+            failed: None,
+        });
+        visit
+    }
+
+    #[test]
+    fn a_host_is_known_by_its_own_name() {
+        // Which the address of the page gives, whether or not the DNS was
+        // asked.
+        let mut visit = snapshot(&[], "");
+        visit.hops[0].url = "https://Shop.Platform.test./en".into();
+        let detections = detect(&PLACES, &visit);
+
+        let platform = found(&detections, "Platform");
+        assert_eq!(platform.confidence, 90);
+        assert_eq!(platform.evidence, ["host shop.platform.test"]);
+    }
+
+    #[test]
+    fn a_host_is_known_by_the_names_it_is_an_alias_for() {
+        let visit = named(
+            "https://www.site.test/",
+            &["site.cdn.test", "shops.platform.test"],
+            &[],
+            &[],
+        );
+        let detections = detect(&PLACES, &visit);
+        assert_eq!(
+            found(&detections, "Platform").evidence,
+            ["host is an alias for shops.platform.test"]
+        );
+    }
+
+    #[test]
+    fn name_servers_and_the_name_of_an_address_tell_of_a_host_too() {
+        let kept = named("https://site.test/", &[], &["ns1.platformdns.test"], &[]);
+        let detections = detect(&PLACES, &kept);
+        let platform = found(&detections, "Platform");
+        assert_eq!(platform.confidence, 50);
+        assert_eq!(platform.evidence, ["name server ns1.platformdns.test"]);
+
+        let served = named(
+            "https://site.test/",
+            &[],
+            &[],
+            &["s7.platform-servers.test"],
+        );
+        let detections = detect(&PLACES, &served);
+        let platform = found(&detections, "Platform");
+        assert_eq!(platform.confidence, 80);
+        assert_eq!(
+            platform.evidence,
+            ["address is named s7.platform-servers.test"]
+        );
+    }
+
+    #[test]
+    fn what_the_dns_says_in_several_ways_counts_once() {
+        let mut visit = named(
+            "https://www.site.test/",
+            &["shops.platform.test"],
+            &["ns1.platformdns.test"],
+            &["s7.platform-servers.test"],
+        );
+        let detections = detect(&PLACES, &visit);
+        let platform = found(&detections, "Platform");
+        // All of it comes of the one choice of where to keep the site.
+        assert_eq!(platform.confidence, 90);
+        assert_eq!(
+            platform.evidence,
+            [
+                "host is an alias for shops.platform.test",
+                "address is named s7.platform-servers.test",
+                "name server ns1.platformdns.test",
+            ]
+        );
+
+        // What the server sends is another matter, and adds to it.
+        visit.hops[0]
+            .headers
+            .push(("x-platform".into(), "1".into()));
+        let detections = detect(&PLACES, &visit);
+        assert_eq!(found(&detections, "Platform").confidence, 95);
+    }
+
+    #[test]
+    fn only_the_host_that_sent_the_page_is_gone_by() {
+        // A host that only sent the visitor on is not where the site is.
+        let mut visit = snapshot(&[], "");
+        visit.hops[0].url = "https://www.site.test/".into();
+        let mut redirect = visit.hops[0].clone();
+        redirect.url = "https://old.platform.test/".into();
+        redirect.status = 301;
+        visit.hops.insert(0, redirect);
+        assert!(detect(&PLACES, &visit).is_empty());
+
+        // Nor is an address a name.
+        assert_eq!(host_name("https://192.0.2.10/"), None);
+        assert_eq!(host_name("https://[2001:db8::1]:8443/"), None);
+        assert_eq!(host_name("not an address"), None);
+        assert_eq!(
+            host_name("https://WWW.Site.Test.:8443/a").as_deref(),
+            Some("www.site.test")
+        );
+    }
+
+    #[test]
+    fn sites_are_placed_by_the_names_they_go_by() {
+        // The address of the page, the names its host is an alias for, the
+        // name servers of its domain, what its address is called, and what
+        // that makes it.
+        type Case<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+            &'a [&'a str],
+        );
+        let site = "https://www.site.test/";
+        let cases: &[Case] = &[
+            (site, &["cname.vercel-dns.com"], &[], &[], &["Vercel"]),
+            (site, &["abc123.vercel-dns-017.com"], &[], &[], &["Vercel"]),
+            ("https://my-app.vercel.app/", &[], &[], &[], &["Vercel"]),
+            (
+                site,
+                &[],
+                &["ns1.vercel-dns.com", "ns2.vercel-dns.com"],
+                &[],
+                &["Vercel"],
+            ),
+            (
+                site,
+                &["teacher-glances-63085.netlify.com"],
+                &[],
+                &[],
+                &["Netlify"],
+            ),
+            (
+                site,
+                &["netlify.netlifyglobalcdn.com"],
+                &[],
+                &[],
+                &["Netlify"],
+            ),
+            // Netlify's servers are on Amazon's network.
+            (
+                site,
+                &["site.netlify.app"],
+                &[],
+                &["afa7f374f51cc8991.awsglobalaccelerator.com"],
+                &["Netlify"],
+            ),
+            // The rest of netlify.com is the company's own.
+            ("https://app.netlify.com/", &[], &[], &[], &[]),
+            (site, &["someone.github.io"], &[], &[], &["GitHub Pages"]),
+            (
+                site,
+                &[],
+                &[],
+                &["cdn-185-199-108-153.github.com"],
+                &["GitHub Pages"],
+            ),
+            // A neighbour of those addresses, which serves files.
+            (site, &[], &[], &["cdn-185-199-108-133.github.com"], &[]),
+            (
+                site,
+                &[
+                    "site.azurewebsites.net",
+                    "waws-prod-am2-321.sip.azurewebsites.windows.net",
+                    "waws-prod-am2-321-7f2a.westeurope.cloudapp.azure.com",
+                ],
+                &[],
+                &[],
+                &["Azure"],
+            ),
+            (
+                site,
+                &[
+                    "site.azurefd.net",
+                    "shed.dual-low.s-part-0017.t-0009.t-msedge.net",
+                ],
+                &[],
+                &[],
+                &["Azure"],
+            ),
+            (
+                site,
+                &["lb-1233169176.us-east-2.elb.amazonaws.com"],
+                &[],
+                &[],
+                &["AWS"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["ec2-52-0-70-202.compute-1.amazonaws.com"],
+                &["AWS"],
+            ),
+            (
+                site,
+                &["d111111abcdef8.cloudfront.net"],
+                &[],
+                &[],
+                &["AWS", "CloudFront"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["server-13-33-235-73.hel51.r.cloudfront.net"],
+                &["AWS", "CloudFront"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["39.14.241.35.bc.googleusercontent.com"],
+                &["Google Cloud"],
+            ),
+            (site, &["ghs.googlehosted.com"], &[], &[], &["Google Cloud"]),
+            (
+                "https://project-1f2e3.web.app/",
+                &[],
+                &[],
+                &[],
+                &["Google Cloud"],
+            ),
+            // Google's own servers, which carry its own sites.
+            (site, &[], &[], &["lo-in-f100.1e100.net"], &[]),
+            // Heroku is on Amazon's servers.
+            (
+                site,
+                &["frozen-river-1234.herokudns.com"],
+                &[],
+                &["ec2-54-80-1-2.compute-1.amazonaws.com"],
+                &["Heroku"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["ip-66-241-124-1.shared.customer.flyio.net"],
+                &["Fly.io"],
+            ),
+            (
+                site,
+                &[
+                    "site.onrender.com",
+                    "gcp-us-west1-1.origin.onrender.com",
+                    "gcp-us-west1-1.origin.onrender.com.cdn.cloudflare.net",
+                ],
+                &[],
+                &["ip-216-24-57-18.ingress.render.com"],
+                &["Render", "Cloudflare"],
+            ),
+            (site, &["site.up.railway.app"], &[], &[], &["Railway"]),
+            (
+                site,
+                &["site-1e4.pages.dev"],
+                &[],
+                &[],
+                &["Cloudflare Pages", "Cloudflare"],
+            ),
+            (
+                "https://api.someone.workers.dev/",
+                &[],
+                &[],
+                &[],
+                &["Cloudflare Workers", "Cloudflare"],
+            ),
+            (
+                "https://group.gitlab.io/project/",
+                &[],
+                &[],
+                &[],
+                &["GitLab Pages"],
+            ),
+            (site, &["readthedocs.io"], &[], &[], &["Read the Docs"]),
+            (
+                site,
+                &["site.ondigitalocean.app"],
+                &[],
+                &[],
+                &["DigitalOcean"],
+            ),
+            (
+                site,
+                &[],
+                &["ns1.digitalocean.com", "ns2.digitalocean.com"],
+                &[],
+                &["DigitalOcean"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["static.88-198-0-2.clients.your-server.de"],
+                &["Hetzner"],
+            ),
+            (
+                site,
+                &[],
+                &["helium.ns.hetzner.de", "hydrogen.ns.hetzner.com"],
+                &[],
+                &["Hetzner"],
+            ),
+            (site, &[], &[], &["ns510761.ip-198-27-80.net"], &["OVH"]),
+            (site, &[], &[], &["vps-8e720c58.vps.ovh.net"], &["OVH"]),
+            (
+                site,
+                &[],
+                &[],
+                &["139-162-130-5.ip.linodeusercontent.com"],
+                &["Linode"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["45.76.1.1.vultrusercontent.com"],
+                &["Vultr"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["51-15-1-1.rev.poneytelecom.eu"],
+                &["Scaleway"],
+            ),
+            (
+                site,
+                &[],
+                &[],
+                &["10-230-47-212.instances.scw.cloud"],
+                &["Scaleway"],
+            ),
+            (
+                site,
+                &["dualstack.m.sni.global.fastly.net"],
+                &[],
+                &[],
+                &["Fastly"],
+            ),
+            (site, &["www-site.fastly-edge.com"], &[], &[], &["Fastly"]),
+            (
+                site,
+                &["www.site.test.edgekey.net", "e17307.dscb.akamaiedge.net"],
+                &[],
+                &["a23-1-2-3.deploy.static.akamaitechnologies.com"],
+                &["Akamai"],
+            ),
+            (
+                site,
+                &["www.site.test.cdn.cloudflare.net"],
+                &[],
+                &[],
+                &["Cloudflare"],
+            ),
+            (site, &["site.b-cdn.net"], &[], &[], &["bunny.net"]),
+            (site, &["shops.myshopify.com"], &[], &[], &["Shopify"]),
+            (
+                site,
+                &["site.ghost.io", "ghost.map.fastly.net"],
+                &[],
+                &[],
+                &["Ghost", "Fastly"],
+            ),
+            (
+                site,
+                &[],
+                &["ns8.wixdns.net", "ns9.wixdns.net"],
+                &[],
+                &["Wix"],
+            ),
+            (site, &["cdn1.wixdns.net"], &[], &[], &["Wix"]),
+            (
+                site,
+                &["ext-cust.squarespace.com"],
+                &[],
+                &[],
+                &["Squarespace"],
+            ),
+            (site, &["proxy-ssl.webflow.com"], &[], &[], &["Webflow"]),
+            (site, &["site.go-vip.net"], &[], &[], &["PHP", "WordPress"]),
+            (
+                site,
+                &["site.wpengine.com"],
+                &[],
+                &[],
+                &["PHP", "WordPress"],
+            ),
+        ];
+        for (url, aliases, name_servers, reverse, expected) in cases {
+            let visit = named(url, aliases, name_servers, reverse);
+            let detections = detect(&Rules::built_in(), &visit);
+            assert_eq!(
+                &summary(&detections),
+                expected,
+                "{url} {aliases:?} {name_servers:?} {reverse:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn who_keeps_a_domains_dns_is_not_taken_for_who_serves_its_pages() {
+        // Name servers that answer for sites kept anywhere at all.
+        for name_servers in [
+            ["damian.ns.cloudflare.com", "sureena.ns.cloudflare.com"],
+            ["ns-1283.awsdns-32.org", "ns-421.awsdns-52.com"],
+            ["ns1-39.azure-dns.com", "ns2-39.azure-dns.net"],
+            [
+                "ns-cloud-a1.googledomains.com",
+                "ns-cloud-a2.googledomains.com",
+            ],
+            ["dns1.p08.nsone.net", "dns2.p08.nsone.net"],
+            ["ns77.domaincontrol.com", "ns78.domaincontrol.com"],
+        ] {
+            let visit = named("https://www.site.test/", &[], &name_servers, &[]);
+            let detections = detect(&Rules::built_in(), &visit);
+            assert!(detections.is_empty(), "{name_servers:?}: {detections:#?}");
+        }
+    }
+
+    #[test]
+    fn names_that_only_look_like_a_platforms_are_not_taken_for_it() {
+        type Case<'a> = (&'a str, &'a [&'a str], &'a [&'a str]);
+        let cases: &[Case] = &[
+            // A domain that ends as a platform's does without being under it.
+            (
+                "https://notvercel.app.site.test/",
+                &["myvercel-dns.com.site.test"],
+                &[],
+            ),
+            ("https://www.site.test/", &["github.io.site.test"], &[]),
+            ("https://www.mygithub.io.test/", &[], &[]),
+            // An address named for its place in a network that is not OVH's.
+            (
+                "https://www.site.test/",
+                &[],
+                &["ip-10-0-3-7.eu-west-1.compute.internal"],
+            ),
+            (
+                "https://www.site.test/",
+                &[],
+                &["ip-216-24-57-18.ingress.site.test"],
+            ),
+            // The platforms' own front pages.
+            ("https://vercel.com/", &[], &[]),
+            ("https://www.heroku.com/", &[], &[]),
+            ("https://wordpress.com/", &[], &[]),
+        ];
+        for (url, aliases, reverse) in cases {
+            let visit = named(url, aliases, &[], reverse);
+            let detections = detect(&Rules::built_in(), &visit);
+            assert!(detections.is_empty(), "{url}: {detections:#?}");
+        }
+    }
+
+    #[test]
+    fn names_from_the_dns_are_quoted_as_one_short_line() {
+        let long = format!("{}.platform.test", "a".repeat(200));
+        let visit = named("https://www.site.test/", &[&long], &[], &[]);
+        let detections = detect(&PLACES, &visit);
+        let evidence = &found(&detections, "Platform").evidence[0];
+        assert!(
+            evidence.starts_with("host is an alias for aaa"),
+            "{evidence}"
+        );
+        assert!(text::width(evidence) <= "host is an alias for ".len() + MAX_QUOTE);
     }
 
     #[test]

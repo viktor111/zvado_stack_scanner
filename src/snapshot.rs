@@ -54,6 +54,23 @@ pub struct Snapshot {
     /// that was asked for.
     #[serde(default)]
     pub probes: Option<Vec<Probe>>,
+    /// What the DNS says of the host that sent the page, when it was asked.
+    #[serde(default)]
+    pub dns: Option<Dns>,
+}
+
+/// What the DNS says of a host and of the address a page came from.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Dns {
+    /// The names the host is an alias for, in the order the DNS leads
+    /// through them: what its CNAME record names, and so on.
+    pub aliases: Vec<String>,
+    /// The name servers of the domain the host is in.
+    pub name_servers: Vec<String>,
+    /// The names that the address the page came from goes by.
+    pub reverse: Vec<String>,
+    /// Why some of this may be missing, when a question went unanswered.
+    pub failed: Option<String>,
 }
 
 /// What became of the scripts a page loads.

@@ -94,6 +94,13 @@ pub enum Source {
     /// What a server sent along with an error status: the page itself when
     /// it is one, and the answers to requests for pages that are not there.
     ErrorPage,
+    /// The name of the host that sent the page, and each name the DNS says
+    /// that one is an alias for.
+    Host,
+    /// The name of a name server of the domain the host is in.
+    NameServer,
+    /// A name that the address the page came from goes by in the DNS.
+    ReverseDns,
 }
 
 /// One observation that points to a technology.
@@ -263,6 +270,9 @@ enum Where {
     Code,
     CertificateIssuer,
     ErrorPage,
+    Host,
+    NameServer,
+    ReverseDns,
 }
 
 impl Written {
@@ -316,6 +326,9 @@ impl WrittenSignal {
             (Where::Code, None) => Source::ScriptBody,
             (Where::CertificateIssuer, None) => Source::CertIssuer,
             (Where::ErrorPage, None) => Source::ErrorPage,
+            (Where::Host, None) => Source::Host,
+            (Where::NameServer, None) => Source::NameServer,
+            (Where::ReverseDns, None) => Source::ReverseDns,
         };
         // A header or a meta tag says something by being there. The other
         // sources are always there, so only what is in them does.
@@ -459,6 +472,10 @@ mod tests {
               { where = "script", pattern = '/widget\.min\.js', weight = 0.9 },
               { where = "code", pattern = 'WidgetVersion', weight = 0.95 },
               { where = "certificate-issuer", pattern = 'Widget CA', weight = 0.4 },
+              { where = "error-page", pattern = 'No widget here', weight = 0.3 },
+              { where = "host", pattern = '\.widget\.app$', weight = 0.35 },
+              { where = "name-server", pattern = '\.widgetdns\.com$', weight = 0.45 },
+              { where = "reverse-dns", pattern = '\.widgethost\.net$', weight = 0.55 },
             ]
 
             [[tech]]
@@ -489,10 +506,19 @@ mod tests {
                 &Source::Script,
                 &Source::ScriptBody,
                 &Source::CertIssuer,
+                &Source::ErrorPage,
+                &Source::Host,
+                &Source::NameServer,
+                &Source::ReverseDns,
             ]
         );
         let weights: Vec<f64> = widget.signals.iter().map(|signal| signal.weight).collect();
-        assert_eq!(weights, [0.5, 0.8, 0.6, 0.7, 0.9, 0.9, 0.95, 0.4]);
+        assert_eq!(
+            weights,
+            [
+                0.5, 0.8, 0.6, 0.7, 0.9, 0.9, 0.95, 0.4, 0.3, 0.35, 0.45, 0.55
+            ]
+        );
         // A header without a pattern need only be there.
         assert!(widget.signals[0].pattern.is_match(""));
         assert_eq!(named(&rules, "Engine").category, Category::Backend);

@@ -3,6 +3,7 @@
 mod apis;
 mod cert;
 mod detect;
+mod dns;
 mod fetch;
 mod guard;
 mod output;
@@ -49,9 +50,10 @@ const MAX_QUOTED_TARGET: usize = 80;
 ///
 /// Only what a browser would load is requested: the page, and the scripts
 /// it names. --follow-apis adds the front page of each API host that the
-/// site's code calls, and --deep a few pages that are not there. Everything
-/// is inferred from what the servers send back, so a result is an informed
-/// guess, and a site can hide or fake what it runs on.
+/// site's code calls, and --deep a few pages that are not there. The DNS
+/// is asked what it says of the host, unless --no-dns leaves it out.
+/// Everything is inferred from what the servers send back, so a result is
+/// an informed guess, and a site can hide or fake what it runs on.
 ///
 /// Exits with 0 when every target was scanned, 1 when any could not be, and
 /// 2 on a usage error. With --score, also with 1 when the results fall short
@@ -115,6 +117,12 @@ struct Cli {
     /// A framework shows in its error page when it shows nowhere else
     #[arg(long, conflicts_with = "replay")]
     deep: bool,
+
+    /// Leave the DNS out of it. Otherwise it is asked what the host is an
+    /// alias for, whose name servers answer for its domain and what its
+    /// address is called, which often tells where a site is kept
+    #[arg(long, conflicts_with = "replay")]
+    no_dns: bool,
 
     /// What to send as the User-Agent header
     #[arg(short = 'A', long, value_name = "STRING", default_value = concat!("zss/", env!("CARGO_PKG_VERSION")))]
@@ -317,6 +325,7 @@ fn scanner(cli: &Cli, rules: Arc<Rules>) -> Result<Arc<Scanner>> {
             .follow_apis
             .then(|| usize::try_from(cli.follow_limit).unwrap_or(usize::MAX)),
         deep: cli.deep,
+        dns: !cli.no_dns,
     })
     .context("cannot set up the HTTP client (is --user-agent printable text?)")?;
     Ok(Arc::new(Scanner::new(
@@ -491,6 +500,14 @@ mod tests {
         assert!(cli.deep && cli.follow_apis && cli.no_scripts);
         // A replay requests nothing.
         assert!(parse(&["--replay", "kept", "--deep"]).is_err());
+    }
+
+    #[test]
+    fn the_dns_is_asked_unless_told_not_to() {
+        assert!(!parse(&["site.test"]).unwrap().no_dns);
+        assert!(parse(&["site.test", "--no-dns"]).unwrap().no_dns);
+        // A replay asks nothing of anyone.
+        assert!(parse(&["--replay", "kept", "--no-dns"]).is_err());
     }
 
     #[test]

@@ -1,11 +1,16 @@
 //! Hand-built snapshots and reports, a small local web server, and a
 //! directory to write in, for tests.
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use hickory_resolver::proto::op::{Message, ResponseCode};
+use hickory_resolver::proto::rr::rdata::{CNAME, NS, PTR};
+use hickory_resolver::proto::rr::{Name, RData, Record};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 
 use crate::cert::CertInfo;
 use crate::detect::Detection;
@@ -34,6 +39,7 @@ pub fn snapshot(headers: &[(&str, &str)], body: &str) -> Snapshot {
         script_count: None,
         apis: None,
         probes: None,
+        dns: None,
     }
 }
 
@@ -114,6 +120,7 @@ pub fn report_with(target: &str, technologies: Vec<Detection>) -> Report {
         apis: None,
         probes: None,
         certificate: None,
+        dns: None,
         error: None,
     }
 }
@@ -132,6 +139,7 @@ pub fn api(url: &str, named_in: &str, technologies: Vec<Detection>) -> Api {
         hidden: 0,
         probes: None,
         certificate: None,
+        dns: None,
         error: None,
     }
 }
@@ -192,6 +200,78 @@ pub async fn serve(respond: impl Fn(&str) -> String + Send + Sync + 'static) -> 
         }
     });
     port
+}
+
+/// A name server on a local port, and what it has been asked.
+pub struct NameServer {
+    pub address: SocketAddr,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl NameServer {
+    /// The questions that have arrived, each as the record's type and the
+    /// name, such as `CNAME www.site.test`, sorted. One that was repeated
+    /// for want of an answer is listed once.
+    pub fn asked(&self) -> Vec<String> {
+        let mut asked = self.asked.lock().unwrap().clone();
+        asked.sort();
+        asked.dedup();
+        asked
+    }
+}
+
+/// Answers DNS questions on a local port until the test ends, from
+/// `records`: each a name, the type of a record there (`CNAME`, `NS` or
+/// `PTR`) and the name that the record gives. A name that is not among them
+/// does not exist. A question about a name with a record of the made-up
+/// type `SILENT` gets no answer at all.
+pub async fn name_server(records: &[(&str, &str, &str)]) -> NameServer {
+    let records: Vec<(String, String, String)> = records
+        .iter()
+        .map(|(name, kind, value)| (name.to_lowercase(), kind.to_string(), value.to_string()))
+        .collect();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let heard = asked.clone();
+    tokio::spawn(async move {
+        let mut buffer = [0u8; 2048];
+        while let Ok((length, from)) = socket.recv_from(&mut buffer).await {
+            let Ok(query) = Message::from_vec(&buffer[..length]) else {
+                continue;
+            };
+            let mut answer = Message::response(query.metadata.id, query.metadata.op_code);
+            answer.metadata.recursion_desired = query.metadata.recursion_desired;
+            answer.metadata.recursion_available = true;
+            let mut silent = false;
+            for question in &query.queries {
+                let name = question.name().to_ascii();
+                let name = name.trim_end_matches('.').to_lowercase();
+                let kind = question.query_type().to_string();
+                heard.lock().unwrap().push(format!("{kind} {name}"));
+                answer.add_query(question.clone());
+
+                let known: Vec<_> = records.iter().filter(|record| record.0 == name).collect();
+                silent |= known.iter().any(|record| record.1 == "SILENT");
+                if known.is_empty() {
+                    answer.metadata.response_code = ResponseCode::NXDomain;
+                }
+                for (_, _, value) in known.iter().filter(|record| record.1 == kind) {
+                    let value = Name::from_ascii(value).unwrap();
+                    let data = match kind.as_str() {
+                        "CNAME" => RData::CNAME(CNAME(value)),
+                        "NS" => RData::NS(NS(value)),
+                        _ => RData::PTR(PTR(value)),
+                    };
+                    answer.add_answer(Record::from_rdata(question.name().clone(), 60, data));
+                }
+            }
+            if !silent {
+                let _ = socket.send_to(&answer.to_vec().unwrap(), from).await;
+            }
+        }
+    });
+    NameServer { address, asked }
 }
 
 /// A directory of a test's own, removed when the test ends.

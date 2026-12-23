@@ -16,6 +16,9 @@ signals = [
   { where = "cookie", pattern = '^wordpress_|^wp-settings-', weight = 0.95 },
   # What its REST API answers for a path it has no route for.
   { where = "error-page", pattern = '"code":\s*"rest_no_route"', weight = 0.95 },
+  # Hosts that keep WordPress and nothing else: WordPress.com with its
+  # VIP service, and WP Engine.
+  { where = "host", pattern = '\.wordpress\.com$|\.go-vip\.(?:net|co)$|\.wpengine\.com$|\.wpenginepowered\.com$', weight = 0.9 },
 ]
 
 [[tech]]
@@ -44,6 +47,8 @@ name = "Ghost"
 category = "cms"
 signals = [
   { where = "meta", name = "generator", pattern = '^Ghost(?: (?<version>\d+\.\d+))?', weight = 0.99 },
+  # Where Ghost's makers host it, and nothing else.
+  { where = "host", pattern = '\.ghost\.io$', weight = 0.9 },
 ]
 
 [[tech]]
@@ -54,6 +59,7 @@ signals = [
   { where = "header", name = "x-shopify-stage", weight = 0.99 },
   { where = "header", name = "powered-by", pattern = '^Shopify', weight = 0.99 },
   { where = "html", pattern = 'cdn\.shopify\.com', weight = 0.8 },
+  { where = "host", pattern = '(?:^|\.)myshopify\.com$', weight = 0.95 },
 ]
 
 [[tech]]
@@ -62,6 +68,8 @@ category = "cms"
 signals = [
   { where = "header", name = "x-wix-request-id", weight = 0.99 },
   { where = "meta", name = "generator", pattern = '^Wix\.com Website Builder', weight = 0.99 },
+  { where = "host", pattern = '\.wixdns\.net$|\.wixsite\.com$', weight = 0.9 },
+  { where = "name-server", pattern = '^ns\d+\.wixdns\.net$', weight = 0.85 },
 ]
 
 [[tech]]
@@ -70,6 +78,8 @@ category = "cms"
 signals = [
   { where = "header", name = "server", pattern = '^Squarespace$', weight = 0.99 },
   { where = "html", pattern = 'static1\.squarespace\.com', weight = 0.8 },
+  # What a domain of one's own is made an alias for.
+  { where = "host", pattern = '^ext-(?:cust|sq)\.squarespace\.com$', weight = 0.95 },
 ]
 
 [[tech]]
@@ -78,6 +88,7 @@ category = "cms"
 signals = [
   { where = "meta", name = "generator", pattern = '^Webflow$', weight = 0.99 },
   { where = "html", pattern = '\sdata-wf-site="', weight = 0.95 },
+  { where = "host", pattern = '^(?:proxy-ssl(?:-geo)?|cdn)\.webflow\.com$|\.webflow\.io$', weight = 0.95 },
 ]
 
 [[tech]]
