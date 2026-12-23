@@ -328,8 +328,10 @@ followed as well.
   the rest are not asked about. An address without a name is no failure:
   most have none.
 - When a proxy is configured through the environment (`HTTPS_PROXY` and the
-  like), the DNS is not asked at all. The proxy looks the names up, and no
-  name of a site leaves your machine any other way.
+  like), the DNS is not asked at all. The proxy looks the names up, and `zss`
+  looks none up on its own account: a name is resolved on your machine only
+  for a request that your settings send past the proxy. The address an
+  answer came from is the proxy's then, and is not reported.
 - `--no-dns` leaves the DNS alone. The host's own name still counts.
 
 ### Private addresses
@@ -337,19 +339,35 @@ followed as well.
 A redirect says where to go next, and a page names the scripts to fetch and
 the hosts its code calls, so the site being scanned chooses where `zss`
 connects. A site on the public internet could point it at `localhost` or at a
-device on your network. Browsers refuse that, and so does `zss`: when the
-target is on a public address, a redirect to a private one stops the scan with
-an error, and scripts and API hosts on private addresses are left alone (a note
-says how many). Names are checked as they are resolved, so one that resolves to
-a private address is refused the same way.
+device on your network. Browsers refuse that, and so does `zss`: a redirect to
+a private address stops the scan with an error, and scripts and API hosts on
+private addresses are left alone (a note says how many).
 
-A target that is itself on a private address, such as `localhost:3000` or a
-host on your intranet, is your own choice, and is scanned in full.
-`--allow-private` lifts the restriction for public targets as well.
+Names are checked as they are resolved, at the moment of connecting. One that
+resolves to a private address is refused the same way, and one that resolves
+to both kinds is connected to at its public addresses only. An IPv6 address
+that carries an IPv4 one (NAT64, 6to4) is as private as the one it carries.
+
+A target that you write as a private address or as `localhost` is your own
+choice, and is scanned in full with whatever it leads to: `localhost:3000`,
+`192.168.1.10`. A target given by any other name is held to public addresses
+like everything else, because what a name resolves to is decided by whoever
+keeps its DNS, and a site could have the guard taken off that way. So a host
+on your intranet that you scan by its name needs `--allow-private`, which
+lifts the restriction for every target:
+
+```text
+$ zss wiki.corp.example
+╭─ wiki.corp.example ────────────────────────────────────────────────── error ─╮
+│ the name resolves to a private address (--allow-private scans it regardless) │
+╰──────────────────────────────────────────────────────────────────────────────╯
+```
 
 When a proxy is configured through the environment (`HTTPS_PROXY` and the
-like), the proxy resolves the names, so only addresses written out as numbers
-can be checked.
+like), the proxy resolves the names of what goes through it, where `zss`
+cannot check them: of those requests, only the ones for an address written
+out as numbers are refused. What your settings send past the proxy is checked
+as usual.
 
 ## Confidence
 

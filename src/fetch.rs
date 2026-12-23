@@ -17,7 +17,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::apis;
 use crate::cert::CertInfo;
 use crate::dns::Lookups;
-use crate::guard::{self, PublicOnly};
+use crate::guard::{self, Proxies, PublicOnly};
 use crate::page::Page;
 use crate::probe::{self, Place};
 use crate::snapshot::{Apis, Dns, Followed, Hop, Outcome, Probe, Script, ScriptCount, Snapshot};
@@ -89,6 +89,9 @@ pub struct Fetcher {
     /// Connects to public addresses only. `None` when a public site may lead
     /// anywhere.
     public_only: Option<Client>,
+    /// The proxies that requests go through, as far as the environment
+    /// names any.
+    proxies: Proxies,
     timeout: Duration,
     scripts: bool,
     follow_apis: Option<usize>,
@@ -103,6 +106,7 @@ struct Visit {
     client: Client,
     /// Whether what the site leads to is held to public addresses.
     guarded: bool,
+    proxies: Proxies,
     deadline: Instant,
     /// What the deadline was set from, for saying so when it passes.
     timeout: Duration,
@@ -117,22 +121,30 @@ impl Fetcher {
     /// `proxies` says whether requests go through the proxy that the
     /// environment names, if it names one.
     fn build(options: Options, proxies: bool) -> reqwest::Result<Self> {
+        let proxied = proxies;
+        let proxies = match proxied {
+            true => Proxies::from_env(),
+            false => Proxies::default(),
+        };
         let public_only = if options.allow_private {
             None
         } else {
-            Some(client(&options, true, proxies)?)
+            let guard = PublicOnly {
+                proxies: proxies.clone(),
+            };
+            Some(builder(&options, Some(guard), proxied).build()?)
         };
         Ok(Fetcher {
-            open: client(&options, false, proxies)?,
+            open: builder(&options, None, proxied).build()?,
             public_only,
             timeout: options.timeout,
             scripts: options.scripts,
             follow_apis: options.follow_apis,
             deep: options.deep,
-            // Behind a proxy it is the proxy that looks names up, and no
-            // name of a site leaves this machine any other way. Nor would
-            // the address a response came from be the site's.
-            lookups: (options.dns && !(proxies && proxied())).then(|| Arc::new(Lookups::system())),
+            // Behind a proxy it is the proxy that looks names up, and zss
+            // asks nothing about a site on its own.
+            lookups: (options.dns && !proxies.any()).then(|| Arc::new(Lookups::system())),
+            proxies,
         })
     }
 
@@ -142,19 +154,17 @@ impl Fetcher {
     /// DNS is asked about the host meanwhile.
     pub async fn fetch(&self, target: &Target) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + self.timeout;
-        // A target on a private address is the user's own choice, and so is
-        // what it leads to. For any other, the guard applies.
-        let guarded = match &self.public_only {
-            None => false,
-            Some(_) => {
-                let private = guard::reaches_private(&target.url);
-                match timeout_at(deadline, private).await {
-                    Ok(private) => !private,
-                    Err(_) => return Err(timed_out(self.timeout)),
-                }
-            }
-        };
-        self.visit(target, guarded, deadline).await
+        self.visit(target, self.guards(target), deadline).await
+    }
+
+    /// Whether the visit to `target` is held to public addresses.
+    ///
+    /// A target that is written as a private address or as `localhost` is
+    /// the user's own choice, and so is what it leads to. Any other is held
+    /// to public addresses, itself included: what a name resolves to is for
+    /// its DNS to say, and a site could have the guard taken off by it.
+    fn guards(&self, target: &Target) -> bool {
+        self.public_only.is_some() && !guard::names_private_place(&target.url)
     }
 
     async fn visit(
@@ -169,11 +179,17 @@ impl Fetcher {
                 _ => self.open.clone(),
             },
             guarded,
+            proxies: self.proxies.clone(),
             deadline,
             timeout: self.timeout,
             lookups: self.lookups.clone(),
         };
 
+        // A target that is a private address written out is not held to
+        // public ones, so there is only its name to judge here.
+        if visit.at_private_proxy(&target.url).await {
+            return Err(private_target());
+        }
         let page = load(&visit, target.url.clone(), MAX_BODY, Redirects::Anywhere).await?;
         // The DNS has nothing to wait for but the page, and what is read
         // next does not wait for the DNS.
@@ -217,6 +233,25 @@ impl Fetcher {
         snapshot.apis = apis;
         snapshot.probes = probes;
         snapshot
+    }
+}
+
+impl Visit {
+    /// Whether `url`, which the site leads to, is one that may not be
+    /// asked for: a private address written out, where the visit is held
+    /// to public ones. A name is judged when it is connected to, but for
+    /// the names of the proxies, which have to be judged here.
+    async fn forbids(&self, url: &Url) -> bool {
+        self.guarded && (guard::names_private_address(url) || self.at_private_proxy(url).await)
+    }
+
+    /// Whether `url` is for the host of a proxy, by its name, and that host
+    /// is on a private address the visit is held away from.
+    async fn at_private_proxy(&self, url: &Url) -> bool {
+        self.guarded
+            && timeout_at(self.deadline, self.proxies.reached_privately(url))
+                .await
+                .unwrap_or(true)
     }
 }
 
@@ -292,7 +327,7 @@ async fn load(
             Ok(Err(error)) => return Err(failure(&error)),
             Err(_) => return Err(timed_out(visit.timeout)),
         };
-        hops.push(hop(&response));
+        hops.push(hop(&response, visit.proxies.any()));
 
         let Some(next) = redirect(&response) else {
             break response;
@@ -307,7 +342,7 @@ async fn load(
                 private: false,
             });
         }
-        if visit.guarded && guard::names_private_address(&next) {
+        if visit.forbids(&next).await {
             return Err(private_redirect(&next));
         }
         url = next;
@@ -403,7 +438,7 @@ async fn follow_apis(visit: &Visit, snapshot: &Snapshot, limit: usize, deep: boo
         let (visit, permits) = (visit.clone(), permits.clone());
         tasks.spawn(async move {
             let _permit = permits.acquire_owned().await.ok();
-            let mut outcome = if visit.guarded && guard::names_private_address(&candidate.url) {
+            let mut outcome = if visit.forbids(&candidate.url).await {
                 Err(private_target())
             } else {
                 load(
@@ -479,12 +514,10 @@ fn timed_out(timeout: Duration) -> Failure {
     }
 }
 
-fn client(options: &Options, public_only: bool, proxies: bool) -> reqwest::Result<Client> {
-    builder(options, public_only, proxies).build()
-}
-
-/// The makings of an HTTP client that visits as `options` say.
-fn builder(options: &Options, public_only: bool, proxies: bool) -> ClientBuilder {
+/// The makings of an HTTP client that visits as `options` say: one that
+/// resolves names through `guard`, when there is one, and that goes through
+/// the proxies of the environment when `proxied`.
+fn builder(options: &Options, guard: Option<PublicOnly>, proxied: bool) -> ClientBuilder {
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -498,30 +531,22 @@ fn builder(options: &Options, public_only: bool, proxies: bool) -> ClientBuilder
         .redirect(Policy::none())
         .tls_info(true)
         .tls_danger_accept_invalid_certs(options.insecure);
-    if !proxies {
+    if !proxied {
         builder = builder.no_proxy();
     }
-    // Behind a proxy, the only name resolved here is the proxy's own, and
-    // the proxy looks up the rest. Addresses written into a URL are still
-    // checked.
-    if public_only && !(proxies && proxied()) {
-        builder = builder.dns_resolver(PublicOnly);
+    // The guard resolves every name that is connected to from here. What
+    // goes through a proxy is resolved by the proxy, and which requests
+    // those are is for the environment to say: one variable may cover one
+    // scheme only, and another may exempt hosts.
+    if let Some(guard) = guard {
+        builder = builder.dns_resolver(guard);
     }
     builder
 }
 
-/// Whether the environment tells HTTP clients to go through a proxy.
-fn proxied() -> bool {
-    ["http_proxy", "https_proxy", "all_proxy"]
-        .iter()
-        .any(|name| {
-            [name.to_string(), name.to_uppercase()]
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-        })
-}
-
-fn hop(response: &Response) -> Hop {
+/// What is kept of `response`. Behind a proxy the address it came from is
+/// the proxy's and says nothing of the site, so it is not kept.
+fn hop(response: &Response, proxied: bool) -> Hop {
     Hop {
         url: response.url().to_string(),
         status: response.status().as_u16(),
@@ -533,7 +558,10 @@ fn hop(response: &Response) -> Hop {
                 (name.as_str().to_string(), value)
             })
             .collect(),
-        address: response.remote_addr().map(|address| address.to_string()),
+        address: response
+            .remote_addr()
+            .filter(|_| !proxied)
+            .map(|address| address.to_string()),
     }
 }
 
@@ -652,7 +680,7 @@ async fn fetch_script(
     budget: &AtomicUsize,
 ) -> Result<Script, Skipped> {
     for _ in 0..=MAX_SCRIPT_REDIRECTS {
-        if visit.guarded && guard::names_private_address(&url) {
+        if visit.forbids(&url).await {
             return Err(Skipped::Private);
         }
         let request = visit.client.get(url.clone()).header(ACCEPT, "*/*").send();
@@ -691,9 +719,7 @@ async fn fetch_script(
     Err(Skipped::Unread)
 }
 
-/// The host is on a private address. For a target, that means its name gave
-/// a public address when it was looked at and a private one when it was
-/// connected to.
+/// The host is on a private address, which its name does not say.
 fn private_target() -> Failure {
     Failure {
         message: "the name resolves to a private address (--allow-private scans it regardless)"
@@ -1479,6 +1505,7 @@ mod tests {
         let visit = Visit {
             client: fetcher(Duration::from_secs(5), false).public_only.unwrap(),
             guarded: true,
+            proxies: Proxies::default(),
             deadline: Instant::now() + Duration::from_secs(5),
             timeout: Duration::from_secs(5),
             lookups: None,
@@ -1530,6 +1557,151 @@ mod tests {
             ..options(Duration::from_secs(5))
         });
         assert!(fetcher.public_only.is_none());
+        for url in ["https://example.com/", "http://intranet.corp/"] {
+            assert!(!fetcher.guards(&Target::parse(url).unwrap()), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_target_is_the_users_choice_only_as_far_as_it_says_where_it_is() {
+        let fetcher = fetcher(Duration::from_secs(5), false);
+        let guards = |url: &str| fetcher.guards(&Target::parse(url).unwrap());
+        // Written as a private address or as this machine, a target is
+        // meant to be one.
+        for url in [
+            "http://127.0.0.1:8080/",
+            "http://192.168.1.10/",
+            "http://[::1]:3000/",
+            "http://localhost:3000/",
+            "http://app.localhost/",
+        ] {
+            assert!(!guards(url), "{url}");
+        }
+        // A name says nothing of where it resolves to. Its DNS does, and
+        // could say this machine for a site on the public internet.
+        for url in [
+            "https://example.com/",
+            "http://intranet.corp/",
+            "http://router/",
+            "https://1.1.1.1/",
+        ] {
+            assert!(guards(url), "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_that_resolves_to_a_private_address_is_not_connected_to() {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let port = serve(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            response("200 OK", &[], "secret")
+        })
+        .await;
+        // `localhost` stands for any name whose DNS says a private address,
+        // visited the way every target but one written as private is.
+        let target = Target::parse(&format!("http://localhost:{port}/")).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let failure = fetcher(Duration::from_secs(5), false)
+            .visit(&target, true, deadline)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            failure.message,
+            "the name resolves to a private address (--allow-private scans it regardless)"
+        );
+        assert!(failure.private);
+        assert!(!failure.retryable);
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// A fetcher that takes `proxy` for the proxy of the environment, and
+    /// goes straight to the server all the same, as it would for a host
+    /// that the environment exempts.
+    fn fetcher_behind(proxy: &str) -> Fetcher {
+        let options = options(Duration::from_secs(5));
+        let proxies = Proxies::of([proxy.to_string()]);
+        let guard = PublicOnly {
+            proxies: proxies.clone(),
+        };
+        let mut fetcher = fetcher_with(Options { ..options });
+        fetcher.public_only = Some(
+            builder(&self::options(Duration::from_secs(5)), Some(guard), false)
+                .build()
+                .unwrap(),
+        );
+        fetcher.proxies = proxies;
+        fetcher
+    }
+
+    #[tokio::test]
+    async fn a_site_cannot_lead_the_scan_to_the_proxy_by_its_name() {
+        // The proxy's name has to resolve to wherever the proxy is, and a
+        // site that knows the name could send the scan there.
+        let requests = Arc::new(AtomicUsize::new(0));
+        let seen = requests.clone();
+        let port = serve(move |request| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            match path(request) {
+                "/" => {
+                    let asked = request.to_lowercase();
+                    let asked = asked.split("host: ").nth(1).unwrap();
+                    let port = asked.lines().next().unwrap().rsplit(':').next().unwrap();
+                    let to = format!("http://localhost:{port}/admin");
+                    response("302 Found", &[("Location", &to)], "")
+                }
+                _ => response("200 OK", &[], "admin"),
+            }
+        })
+        .await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let failure = fetcher_behind("http://localhost:3128")
+            .visit(&target(port, "/"), true, deadline)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            failure.message,
+            format!(
+                "the site redirects to a private address, http://localhost:{port}/admin, \
+                 which was not followed (--allow-private follows it)"
+            )
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Nor is the proxy's name a target to scan unasked.
+        let named = Target::parse(&format!("http://localhost:{port}/")).unwrap();
+        let failure = fetcher_behind("http://localhost:3128")
+            .visit(&named, true, deadline)
+            .await
+            .unwrap_err();
+        assert!(failure.private, "{}", failure.message);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn behind_a_proxy_the_address_an_answer_came_from_is_not_kept() {
+        let port = serve(|_| response("200 OK", &[], "<p>hello</p>")).await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let direct = fetcher(Duration::from_secs(5), false)
+            .visit(&target(port, "/"), false, deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            direct.page().address.as_deref(),
+            Some(format!("127.0.0.1:{port}").as_str())
+        );
+
+        // It would be the proxy's, and say where that is and not the site.
+        let proxied = fetcher_behind("http://proxy.corp:3128")
+            .visit(&target(port, "/"), false, deadline)
+            .await
+            .unwrap();
+        assert_eq!(proxied.page().address, None);
     }
 
     /// A fetcher that follows up to `limit` of the API hosts a site names.
@@ -1822,6 +1994,7 @@ mod tests {
         let visit = |client: Client, guarded| Visit {
             client,
             guarded,
+            proxies: Proxies::default(),
             deadline: Instant::now() + Duration::from_secs(5),
             timeout: Duration::from_secs(5),
             lookups: None,
@@ -2317,7 +2490,7 @@ mod tests {
             allow_private: true,
             ..options
         };
-        let mut client = builder(&options, false, false);
+        let mut client = builder(&options, None, false);
         for host in hosts {
             client = client.resolve(host, SocketAddr::from(([127, 0, 0, 1], 0)));
         }
@@ -2601,6 +2774,6 @@ mod tests {
         assert!(asking(false));
         // One that goes by the environment asks only where no proxy is
         // named there.
-        assert_eq!(asking(true), !proxied());
+        assert_eq!(asking(true), !Proxies::from_env().any());
     }
 }
