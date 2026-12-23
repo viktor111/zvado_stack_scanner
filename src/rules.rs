@@ -157,6 +157,14 @@ impl Rules {
 
     /// The rules of `files` alone.
     pub fn load<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<Rules> {
+        Rules::load_within(files, ROOM)
+    }
+
+    /// The rules of `files`, whose patterns may take `room` bytes together.
+    fn load_within<'a>(
+        files: impl IntoIterator<Item = (&'a str, &'a str)>,
+        mut room: usize,
+    ) -> Result<Rules> {
         // Technologies as written, in the order first described.
         let mut written: Vec<(&str, Written)> = Vec::new();
         let mut places: HashMap<String, usize> = HashMap::new();
@@ -187,7 +195,7 @@ impl Rules {
             .into_iter()
             .map(|(file, tech)| {
                 let name = tech.name.clone();
-                tech.checked(&places)
+                tech.checked(&places, &mut room)
                     .with_context(|| format!("{file}: technology {name:?}"))
             })
             .collect::<Result<Vec<Tech>>>()?;
@@ -203,28 +211,103 @@ impl Rules {
     /// Fails if a technology implies itself by way of others. Detection
     /// passes confidence along implications until nothing changes, which
     /// has to come to an end.
+    ///
+    /// Each technology is gone into once, however many others lead to it,
+    /// and the way to it is kept as a list and not as calls inside calls:
+    /// a file may chain more technologies than there is stack to call
+    /// through, and may lead to each in more ways than can be walked.
     fn check_implications(&self) -> Result<()> {
-        fn visit(techs: &[Tech], at: usize, path: &mut Vec<usize>) -> Result<()> {
-            if let Some(start) = path.iter().position(|&seen| seen == at) {
-                let circle: Vec<&str> = path[start..]
-                    .iter()
-                    .chain([&at])
-                    .map(|&place| techs[place].name.as_str())
-                    .collect();
-                bail!(
-                    "technologies imply each other in a circle: {}",
-                    circle.join(" → ")
-                );
-            }
-            path.push(at);
-            for &implied in &techs[at].implies {
-                visit(techs, implied, path)?;
-            }
-            path.pop();
-            Ok(())
+        #[derive(Clone, Copy, PartialEq)]
+        enum Seen {
+            No,
+            OnTheWay,
+            Through,
         }
-        (0..self.techs.len()).try_for_each(|place| visit(&self.techs, place, &mut Vec::new()))
+        let techs = &self.techs;
+        let mut seen = vec![Seen::No; techs.len()];
+        for start in 0..techs.len() {
+            if seen[start] != Seen::No {
+                continue;
+            }
+            // The way from `start` to where the search is, with how many
+            // of each technology's implications have been followed.
+            let mut way = vec![(start, 0)];
+            seen[start] = Seen::OnTheWay;
+            while let Some((at, followed)) = way.last_mut() {
+                let Some(&implied) = techs[*at].implies.get(*followed) else {
+                    seen[*at] = Seen::Through;
+                    way.pop();
+                    continue;
+                };
+                *followed += 1;
+                match seen[implied] {
+                    Seen::Through => {}
+                    Seen::No => {
+                        seen[implied] = Seen::OnTheWay;
+                        way.push((implied, 0));
+                    }
+                    Seen::OnTheWay => {
+                        let circle: Vec<&str> = way
+                            .iter()
+                            .map(|(place, _)| *place)
+                            .skip_while(|place| *place != implied)
+                            .chain([implied])
+                            .map(|place| techs[place].name.as_str())
+                            .collect();
+                        bail!(
+                            "technologies imply each other in a circle: {}",
+                            circle.join(" → ")
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
     }
+}
+
+/// Memory that the patterns of all the rules may take together, once they
+/// are made ready for matching, and what one pattern may take: an ordinary
+/// one, and the largest there may be.
+///
+/// A pattern a few characters long can ask for megabytes: `\w` stands for
+/// every letter of every script, and `\w{200}` for two hundred of those in
+/// a row. A small file of such patterns would take all the memory there is.
+/// The largest of the built-in patterns takes under a megabyte, and all of
+/// them are counted against the same room as a file's.
+const ROOM: usize = 256 * 1024 * 1024;
+const ORDINARY: usize = 256 * 1024;
+const LARGEST: usize = 2 * 1024 * 1024;
+
+/// `pattern` made ready for matching, in what is left of `room`.
+///
+/// How much a pattern takes cannot be asked, only whether it stays under a
+/// limit. It is counted as an ordinary one where that is enough for it,
+/// and as one of the largest where it is not.
+fn compiled(pattern: &str, ignore_case: bool, room: &mut usize) -> Result<Regex> {
+    for size in [ORDINARY, LARGEST] {
+        ensure!(
+            size <= *room,
+            "the rules hold more patterns, or larger ones, than there is room for: \
+             it is a class of characters repeated many times, as in \\w{{50}}, that makes one large"
+        );
+        let built = RegexBuilder::new(pattern)
+            .case_insensitive(ignore_case)
+            .size_limit(size)
+            .build();
+        match built {
+            Ok(pattern) => {
+                *room -= size;
+                return Ok(pattern);
+            }
+            Err(regex::Error::CompiledTooBig(_)) => {}
+            Err(error) => bail!("`pattern` is not a regular expression: {error}"),
+        }
+    }
+    bail!(
+        "`pattern` takes too much memory: it is a class of characters repeated many times, \
+         as in \\w{{200}}, that makes one large"
+    )
 }
 
 /// A rules file as it is written.
@@ -277,15 +360,16 @@ enum Where {
 
 impl Written {
     /// The technology, once everything written about it holds up. `places`
-    /// tells where each technology of the rules is.
-    fn checked(self, places: &HashMap<String, usize>) -> Result<Tech> {
+    /// tells where each technology of the rules is, and `room` how much
+    /// memory is left for patterns.
+    fn checked(self, places: &HashMap<String, usize>, room: &mut usize) -> Result<Tech> {
         let signals = self
             .signals
             .into_iter()
             .enumerate()
             .map(|(index, signal)| {
                 signal
-                    .checked()
+                    .checked(room)
                     .with_context(|| format!("signal {}", index + 1))
             })
             .collect::<Result<_>>()?;
@@ -312,7 +396,7 @@ impl Written {
 }
 
 impl WrittenSignal {
-    fn checked(self) -> Result<Signal> {
+    fn checked(self, room: &mut usize) -> Result<Signal> {
         let name = self.name.map(|name| name.trim().to_lowercase());
         let source = match (self.r#where, name) {
             (Where::Header, Some(name)) if !name.is_empty() => Source::Header(name),
@@ -344,10 +428,7 @@ impl WrittenSignal {
             self.weight
         );
 
-        let pattern = RegexBuilder::new(&pattern)
-            .case_insensitive(source != Source::ScriptBody)
-            .build()
-            .map_err(|error| anyhow!("`pattern` is not a regular expression: {error}"))?;
+        let pattern = compiled(&pattern, source != Source::ScriptBody, room)?;
         let named: Vec<&str> = pattern.capture_names().flatten().collect();
         ensure!(
             named.iter().all(|name| *name == "version") && named.len() <= 1,
@@ -722,6 +803,134 @@ mod tests {
             problem(&two("excludes = [\"A\"]")),
             "test.toml: technology \"A\": it excludes itself"
         );
+    }
+
+    /// Technologies named by number, each implying those that `implied`
+    /// gives for it.
+    fn implying(count: usize, implied: impl Fn(usize) -> Vec<usize>) -> String {
+        (0..count)
+            .map(|at| {
+                let implied: Vec<String> = implied(at)
+                    .iter()
+                    .map(|other| format!("\"T{other}\""))
+                    .collect();
+                format!(
+                    "[[tech]]\nname = \"T{at}\"\ncategory = \"cdn\"\nimplies = [{}]\n",
+                    implied.join(", ")
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_long_chain_of_implications_is_followed_to_its_end() {
+        // Longer than there is stack to follow it by calls inside calls.
+        let count = 100_000;
+        let chain = |last: Vec<usize>| {
+            implying(count, |at| match at + 1 < count {
+                true => vec![at + 1],
+                false => last.clone(),
+            })
+        };
+        assert!(load(&chain(vec![])).is_ok());
+
+        let problem = problem(&chain(vec![count - 3]));
+        assert_eq!(
+            problem,
+            format!(
+                "technologies imply each other in a circle: T{} → T{} → T{} → T{}",
+                count - 3,
+                count - 2,
+                count - 1,
+                count - 3
+            )
+        );
+    }
+
+    #[test]
+    fn technologies_that_are_implied_in_many_ways_are_gone_into_once() {
+        // Sixty pairs, each of a pair implying both of the next: more ways
+        // from the first to the last than could be walked one by one.
+        let layers = 60;
+        let layered = |last: Vec<usize>| {
+            implying(2 * layers, |at| match at / 2 + 1 < layers {
+                true => vec![2 * (at / 2 + 1), 2 * (at / 2 + 1) + 1],
+                false => last.clone(),
+            })
+        };
+        let started = std::time::Instant::now();
+        assert!(load(&layered(vec![])).is_ok());
+        assert!(
+            problem(&layered(vec![0]))
+                .starts_with("technologies imply each other in a circle: T0 → T2 → ")
+        );
+        assert!(started.elapsed().as_secs() < 5);
+    }
+
+    fn matching(patterns: &[String]) -> String {
+        let signals: Vec<String> = patterns
+            .iter()
+            .map(|pattern| format!("{{ where = \"html\", pattern = '{pattern}', weight = 0.5 }}"))
+            .collect();
+        format!(
+            "[[tech]]\nname = \"A\"\ncategory = \"cdn\"\nsignals = [\n{}\n]\n",
+            signals.join(",\n")
+        )
+    }
+
+    #[test]
+    fn a_pattern_may_take_only_so_much_memory() {
+        // Six megabytes, from seven characters.
+        assert_eq!(
+            problem(&matching(&[r"\w{190}".to_string()])),
+            "test.toml: technology \"A\": signal 1: `pattern` takes too much memory: it is a \
+             class of characters repeated many times, as in \\w{200}, that makes one large"
+        );
+        // What the built-in rules need is there for a file's as well.
+        assert!(
+            load(&matching(&[
+                r#"[^"`]{0,40}\bversion\b\s*\d+\.\d+"#.to_string()
+            ]))
+            .is_ok()
+        );
+        assert!(load(&matching(&[r"\w{20}".to_string()])).is_ok());
+    }
+
+    #[test]
+    fn the_patterns_of_a_file_may_take_only_so_much_memory_together() {
+        // Each of these is allowed, at the better part of a megabyte, and
+        // a few hundred of them make a file of 15 KB.
+        let large: Vec<String> = (0..9).map(|at| format!(r"\w{{20}}{at}")).collect();
+        let within = |patterns: &[String], room: usize| {
+            Rules::load_within([("test.toml", matching(patterns).as_str())], room)
+                .map_err(|error| format!("{error:#}"))
+        };
+
+        // Room for eight of the largest is not room for nine.
+        assert!(within(&large[..8], 8 * LARGEST).is_ok());
+        assert_eq!(
+            within(&large, 8 * LARGEST).unwrap_err(),
+            "test.toml: technology \"A\": signal 9: the rules hold more patterns, or larger \
+             ones, than there is room for: it is a class of characters repeated many times, as \
+             in \\w{50}, that makes one large"
+        );
+        // Patterns of an ordinary size are counted as that, and may be many.
+        let ordinary: Vec<String> = (0..64).map(|at| format!(r"\bwidget-{at}\s+v\d+")).collect();
+        assert!(within(&ordinary, 8 * LARGEST).is_ok());
+        assert!(within(&ordinary, 63 * ORDINARY).is_err());
+        // What there is room for by default is far more than rules need,
+        // and less than a machine has.
+        assert_eq!(ROOM / LARGEST, 128);
+    }
+
+    #[test]
+    fn the_built_in_rules_leave_room_for_a_file_of_ones_own() {
+        // Everything is counted against the same room.
+        let ordinary: Vec<String> = (0..400)
+            .map(|at| format!(r"\bwidget-{at}\s+v\d+"))
+            .collect();
+        let rules = Rules::with([("own.toml", matching(&ordinary).as_str())]).unwrap();
+        assert_eq!(named(&rules, "A").signals.len(), 400);
     }
 
     #[test]

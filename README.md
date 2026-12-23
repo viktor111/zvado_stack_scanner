@@ -508,6 +508,12 @@ $ zss example.com --rules my-rules.toml
 error: my-rules.toml: technology "Widget": signal 2: `weight` must be above 0 and below 1, and is 1.5
 ```
 
+A pattern may take up to 2 MiB of memory once it is made ready for matching,
+and the patterns of all rules together 256 MiB, which is far more than rules
+need. It is a class of characters repeated many times that goes beyond that:
+`\w{200}` is seven characters and asks for six megabytes. So a rules file from
+someone else can be refused, and cannot take the memory of your machine.
+
 ## Snapshots
 
 `zss` works in two steps that do not mix: it collects what a site sends, and
