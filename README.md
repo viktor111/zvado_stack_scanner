@@ -544,16 +544,28 @@ against what you know.
   that are not a letter, a digit, `.`, `-` or `_` are written as `%XX`, so
   `example.com:8443/app` goes to `example.com%3A8443%2Fapp.json`. Scanning a
   target again replaces its file.
+- The files are for you alone (mode 600), and so is the directory when `zss`
+  makes it. A snapshot is written to a new file of its own first and then put
+  in its place, so that a run that is cut short leaves no half of one, and so
+  that nothing left in the directory by someone else is written through.
 - A snapshot holds everything the server sent: every response's headers,
   **including the cookies it set**, the page, the scripts that were read, and
   the certificate's details. With `--follow-apis` it holds the same for each
   host that was followed, and with `--deep` the answers for the missing
   pages. It also holds what the DNS said, unless that was not asked. Treat a
   snapshot of a private site like the site itself.
+- What is kept of a page or a script is text. Bytes that are not UTF-8 are
+  kept as `�`, and so are control characters other than tabs, line ends and
+  page breaks.
 - Most snapshots are under a megabyte. A site with large scripts comes to
-  several, and the limits on what is read put the ceiling near 20 MiB.
+  several, and the limits on what is read put the ceiling near 20 MiB for
+  what sites ordinarily send; a site that sends megabytes of what is not
+  text can come to three times that. A snapshot of more than 64 MiB is not
+  written, since none that large is read back, and is reported as one that
+  could not be saved.
 - The file is JSON and says which layout it is in (`"format": 1`). A snapshot
-  can be written by hand, or cut down to what a test needs.
+  can be written by hand, or cut down to what a test needs. A byte order mark
+  at its start, which some editors add, is passed over.
 - `--replay` takes snapshot files and directories, and in a directory reads
   the `.json` files. `--min-confidence`, `--explain`, `--output` and `--rules`
   apply as they do to a scan; the options about requests have nothing to act
@@ -721,7 +733,8 @@ targets file becomes an `error` result, and the rest of the file is still
 scanned.
 
 With `--replay`, a file that is not a snapshot becomes an `error` result in the
-same way, and the others are still replayed. A path that cannot be read, or a
+same way, and the others are still replayed. So does a file in a directory
+that cannot be read. A path on the command line that cannot be read, or a
 directory with no snapshots in it, is a usage error.
 
 When a snapshot cannot be saved, the scan it belongs to still counts: its

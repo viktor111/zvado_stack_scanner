@@ -8,7 +8,8 @@ use reqwest::Url;
 /// Longest hostname DNS allows.
 const MAX_HOST_LENGTH: usize = 253;
 
-/// Longest target accepted at all.
+/// Longest target accepted at all, in bytes: as it is given, and as the
+/// address it comes to.
 const MAX_TARGET_LENGTH: usize = 2048;
 
 /// A page to scan.
@@ -28,10 +29,9 @@ impl Target {
         if input.is_empty() {
             return Err("empty target".into());
         }
+        let too_long = || format!("target is longer than {MAX_TARGET_LENGTH} bytes");
         if input.len() > MAX_TARGET_LENGTH {
-            return Err(format!(
-                "target is longer than {MAX_TARGET_LENGTH} characters"
-            ));
+            return Err(too_long());
         }
         if input.contains(|c: char| c.is_whitespace() || c.is_control()) {
             return Err("target contains a space or a control character".into());
@@ -67,6 +67,12 @@ impl Target {
             return Err("a user name or password in the address is not supported".into());
         }
         url.set_fragment(None);
+        // Letters that an address cannot hold are written as three bytes
+        // or more each in it. The address is what a snapshot keeps, and
+        // what is read back as the target when the snapshot is replayed.
+        if url.as_str().len() > MAX_TARGET_LENGTH {
+            return Err(format!("{}, written as an address", too_long()));
+        }
 
         Ok(Target { url })
     }
@@ -213,5 +219,24 @@ mod tests {
         ] {
             assert!(Target::parse(bad).is_err(), "{bad:?} should be rejected");
         }
+    }
+
+    #[test]
+    fn a_target_is_only_so_long_as_given_and_as_an_address() {
+        let long = |path: &str| Target::parse(&format!("example.com/{path}"));
+        assert!(long(&"a".repeat(2000)).is_ok());
+        assert_eq!(
+            long(&"a".repeat(2100)).unwrap_err(),
+            "target is longer than 2048 bytes"
+        );
+        // A letter that an address has to write as six bytes: within the
+        // length as given, and far beyond it as the address that a snapshot
+        // would keep and a replay would be given back.
+        assert_eq!(
+            long(&"\u{e9}".repeat(500)).unwrap_err(),
+            "target is longer than 2048 bytes, written as an address"
+        );
+        let kept = long(&"\u{e9}".repeat(300)).unwrap();
+        assert_eq!(Target::parse(kept.url.as_str()).unwrap(), kept);
     }
 }

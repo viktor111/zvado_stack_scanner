@@ -289,6 +289,7 @@ fn load_rules(files: &[PathBuf]) -> Result<Arc<Rules>> {
 /// turns out not to be a snapshot becomes an error report instead, as does
 /// a file that was named.
 fn replay(paths: &[PathBuf], rules: &Rules, min_confidence: u8) -> Result<Vec<Report>> {
+    // Each file, with whether it was named or found in a directory.
     let mut files = Vec::new();
     for path in paths {
         let found =
@@ -296,15 +297,19 @@ fn replay(paths: &[PathBuf], rules: &Rules, min_confidence: u8) -> Result<Vec<Re
         if found.is_empty() {
             bail!("no snapshots (.json files) in {}", path.display());
         }
-        files.extend(found);
+        let named = found.first() == Some(path);
+        files.extend(found.into_iter().map(|file| (file, named)));
     }
-    Ok(files
+    files
         .iter()
-        .map(|file| match store::load(file) {
-            Ok((target, snapshot)) => Report::of(&target, snapshot, rules, min_confidence),
-            Err(reason) => Report::unreadable_snapshot(file, reason),
+        .map(|(file, named)| match store::load(file) {
+            Ok((target, snapshot)) => Ok(Report::of(&target, snapshot, rules, min_confidence)),
+            Err(store::Refused::Unread(error)) if *named => {
+                Err(error).with_context(|| format!("cannot read {}", file.display()))
+            }
+            Err(refused) => Ok(Report::unreadable_snapshot(file, refused.to_string())),
         })
-        .collect())
+        .collect()
 }
 
 /// The scanner that `cli` describes.
@@ -746,6 +751,31 @@ mod tests {
 
         let targets: Vec<&str> = reports.iter().map(|r| r.target.as_str()).collect();
         assert_eq!(targets, ["b.test", "a.test", "a.test"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_file_that_cannot_be_read_is_a_usage_error() {
+        // A file that is there and gives an error to whoever reads it.
+        let unreadable = PathBuf::from("/proc/self/mem");
+        let error = replay(std::slice::from_ref(&unreadable), &Rules::built_in(), 50)
+            .expect_err("the file cannot be read");
+        assert!(
+            format!("{error:#}").starts_with("cannot read /proc/self/mem: "),
+            "{error:#}"
+        );
+
+        // One that is read and is no snapshot is a result like any other.
+        let scratch = testing::Scratch::new();
+        let other = scratch.write("other.json", "{}");
+        let reports = replay(&[other], &Rules::built_in(), 50).unwrap();
+        assert!(
+            reports[0]
+                .error
+                .as_deref()
+                .unwrap()
+                .starts_with("not a snapshot")
+        );
     }
 
     #[test]

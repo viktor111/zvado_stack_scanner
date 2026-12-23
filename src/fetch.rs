@@ -356,7 +356,7 @@ async fn load(
         .and_then(TlsInfo::peer_certificate)
         .and_then(|der| CertInfo::from_der(der, unix_now()).ok());
     let (body, end) = read(response, visit.deadline, limit(max_body)).await;
-    let body = String::from_utf8_lossy(&body).into_owned();
+    let body = text(&body);
     let incomplete = match end {
         End::Whole => None,
         End::Limit => Some(format!(
@@ -578,6 +578,29 @@ fn redirect(response: &Response) -> Option<Url> {
     matches!(next.scheme(), "http" | "https").then_some(next)
 }
 
+/// What was read of a body, as text. What is not text is kept as the
+/// character that stands for that: bytes that are not UTF-8, and the control
+/// characters other than tabs, line ends and page breaks.
+///
+/// A snapshot is written as JSON, in which each of those control characters
+/// takes six bytes. A site that sends megabytes of them would have its
+/// snapshot come to six times what was read, which is more than is read
+/// back, and nothing that is looked for is written with them.
+fn text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let not_text = |c: char| c < ' ' && !matches!(c, '\t' | '\n' | '\r' | '\x0c');
+    match text.contains(not_text) {
+        true => text
+            .chars()
+            .map(|c| match not_text(c) {
+                true => char::REPLACEMENT_CHARACTER,
+                false => c,
+            })
+            .collect(),
+        false => text.into_owned(),
+    }
+}
+
 /// How the reading of a body came to a stop.
 enum End {
     /// Everything the server sent was read.
@@ -715,7 +738,7 @@ async fn fetch_script(
         }
         return Ok(Script {
             url: url.to_string(),
-            body: String::from_utf8_lossy(&body).into_owned(),
+            body: text(&body),
         });
     }
     Err(Skipped::Unread)
@@ -1038,6 +1061,27 @@ mod tests {
         let visit = fetch(port, "/").await.unwrap();
 
         assert_eq!(visit.body, "a\u{fffd}\u{fffd}b");
+    }
+
+    #[test]
+    fn control_characters_are_kept_as_what_is_not_text() {
+        assert_eq!(
+            text(b"a\x00b\x01c\x1b[2Jd\x08\x0b\x1f"),
+            "a\u{fffd}b\u{fffd}c\u{fffd}[2Jd\u{fffd}\u{fffd}\u{fffd}"
+        );
+        // What text is laid out with stays, and so does everything else.
+        let plain = "tab\there\r\nnext line\x0cnext page caf\u{e9} \u{65e5}\u{672c} \u{7f}\u{85}";
+        assert_eq!(text(plain.as_bytes()), plain);
+        assert_eq!(text(b""), "");
+
+        // As JSON, what a megabyte of them comes to is three megabytes at
+        // the most, where it was six.
+        let megabyte = vec![1u8; 1 << 20];
+        let json = serde_json::to_string(&text(&megabyte)).unwrap();
+        assert_eq!(json.len(), 3 * (1 << 20) + 2);
+        let megabyte = vec![0xffu8; 1 << 20];
+        let json = serde_json::to_string(&text(&megabyte)).unwrap();
+        assert_eq!(json.len(), 3 * (1 << 20) + 2);
     }
 
     #[tokio::test]

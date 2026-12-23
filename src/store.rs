@@ -5,9 +5,13 @@
 //! A snapshot file is JSON and holds everything the server sent, including
 //! the cookies it set.
 
+use std::fmt;
 use std::fs;
-use std::io::{self, Read};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use ::time::OffsetDateTime;
 use ::time::format_description::well_known::Rfc3339;
@@ -20,9 +24,14 @@ use crate::target::Target;
 /// mean something else to an older zss.
 const FORMAT: u32 = 1;
 
-/// Largest file read as a snapshot, in bytes. What zss writes stays well
-/// below this: a page of 2 MiB and scripts of 16 MiB, as JSON.
+/// Largest file read as a snapshot, in bytes, and so the largest that is
+/// written. What a visit keeps stays well below this: a page of 2 MiB and
+/// scripts of 16 MiB, which as JSON come to twice that at the very most.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
+
+/// How often a name is tried for the file that a snapshot is first written
+/// to, when someone else's file is in the way.
+const MAX_TRIES: usize = 16;
 
 /// Longest name given to a file, in bytes, without its extension. File
 /// systems allow 255 with it.
@@ -60,9 +69,15 @@ pub struct Store {
 }
 
 impl Store {
-    /// Makes `dir` if it is not there yet.
+    /// Makes `dir` if it is not there yet, for its owner alone: snapshots
+    /// hold the cookies that sites set. A directory that is there already
+    /// is left as it is.
     pub fn open(dir: &Path) -> io::Result<Store> {
-        fs::create_dir_all(dir)?;
+        let mut made = fs::DirBuilder::new();
+        made.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut made, 0o700);
+        made.create(dir)?;
         Ok(Store {
             dir: dir.to_path_buf(),
         })
@@ -85,18 +100,65 @@ impl Store {
         };
         let mut json = serde_json::to_vec_pretty(&written).map_err(io::Error::other)?;
         json.push(b'\n');
+        // A file that would not be read back is of no use to anyone.
+        if json.len() as u64 > MAX_FILE {
+            return Err(io::Error::other(format!(
+                "the snapshot comes to {} MiB, and none of more than {} MiB is read back",
+                json.len() / (1024 * 1024),
+                MAX_FILE / (1024 * 1024)
+            )));
+        }
 
         let name = file_name(target);
         let path = self.dir.join(format!("{name}.json"));
         // Written under another name first, so that a run that is cut short
         // leaves the earlier file or none, and never half of one.
-        let unfinished = self.dir.join(format!("{name}.json.part"));
-        fs::write(&unfinished, json)
-            .and_then(|()| fs::rename(&unfinished, &path))
-            .inspect_err(|_| {
-                let _ = fs::remove_file(&unfinished);
-            })?;
+        let unfinished = self.unfinished(&name, &json)?;
+        fs::rename(&unfinished, &path).inspect_err(|_| {
+            let _ = fs::remove_file(&unfinished);
+        })?;
         Ok(path)
+    }
+
+    /// Writes `json` to a new file next to where the snapshot `name` goes,
+    /// and returns the file.
+    ///
+    /// The file is one that was not there, under a name that cannot be
+    /// known ahead: a fixed name could be made a link by someone else who
+    /// writes to the directory, to have the snapshot written over a file of
+    /// the user's somewhere else, and two visits to the same target would
+    /// write to it at once. It is for its owner alone, as the snapshot it
+    /// becomes is.
+    fn unfinished(&self, name: &str, json: &[u8]) -> io::Result<PathBuf> {
+        static RUN: LazyLock<u64> = LazyLock::new(|| {
+            std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish()
+        });
+        static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+        let mut taken = None;
+        for _ in 0..MAX_TRIES {
+            let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
+            let unfinished = self
+                .dir
+                .join(format!("{name}.json.{:016x}-{number}.part", *RUN));
+            let mut new = fs::OpenOptions::new();
+            new.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+            match new.open(&unfinished) {
+                Ok(mut file) => {
+                    file.write_all(json).inspect_err(|_| {
+                        let _ = fs::remove_file(&unfinished);
+                    })?;
+                    return Ok(unfinished);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => taken = Some(error),
+                Err(error) => return Err(error),
+            }
+        }
+        Err(taken.unwrap_or_else(|| io::Error::other("no file could be made")))
     }
 }
 
@@ -158,23 +220,54 @@ pub fn files(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
+/// Why a file was not read as a snapshot.
+#[derive(Debug)]
+pub enum Refused {
+    /// It could not be read at all.
+    Unread(io::Error),
+    /// It was read, and is not a snapshot that can be judged.
+    Unusable(String),
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Refused::Unread(error) => write!(f, "{error}"),
+            Refused::Unusable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(reason: String) -> Self {
+        Refused::Unusable(reason)
+    }
+}
+
 /// Reads the snapshot in `path`, with the target whose visit it records.
 /// The file may have been written by anyone, so what cannot be a snapshot is
 /// refused, with the reason.
-pub fn load(path: &Path) -> Result<(Target, Snapshot), String> {
+pub fn load(path: &Path) -> Result<(Target, Snapshot), Refused> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .and_then(|file| file.take(MAX_FILE + 1).read_to_end(&mut bytes))
-        .map_err(|error| error.to_string())?;
+        .map_err(Refused::Unread)?;
     if bytes.len() as u64 > MAX_FILE {
         return Err(format!(
             "larger than {} MiB, which no snapshot is",
             MAX_FILE / (1024 * 1024)
-        ));
+        )
+        .into());
     }
+    // Editors on Windows start UTF-8 files with a byte order mark.
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
+    Ok(read(bytes)?)
+}
 
+/// The snapshot that `bytes` hold, and its target.
+fn read(bytes: &[u8]) -> Result<(Target, Snapshot), String> {
     let heading: Heading =
-        serde_json::from_slice(&bytes).map_err(|error| format!("not a snapshot: {error}"))?;
+        serde_json::from_slice(bytes).map_err(|error| format!("not a snapshot: {error}"))?;
     if heading.format != FORMAT {
         return Err(format!(
             "written in format {}, and this zss reads format {FORMAT}",
@@ -182,7 +275,7 @@ pub fn load(path: &Path) -> Result<(Target, Snapshot), String> {
         ));
     }
     let kept: Kept =
-        serde_json::from_slice(&bytes).map_err(|error| format!("not a snapshot: {error}"))?;
+        serde_json::from_slice(bytes).map_err(|error| format!("not a snapshot: {error}"))?;
 
     let target = Target::parse(&kept.url)
         .map_err(|reason| format!("not a snapshot: its address cannot be scanned: {reason}"))?;
@@ -508,7 +601,10 @@ mod tests {
     /// Why `content` is not read as a snapshot.
     fn refused(content: &str) -> String {
         let scratch = Scratch::new();
-        load(&scratch.write("x.json", content)).unwrap_err()
+        match load(&scratch.write("x.json", content)).unwrap_err() {
+            Refused::Unusable(reason) => reason,
+            Refused::Unread(error) => panic!("the file was not read: {error}"),
+        }
     }
 
     fn saved_with(change: impl Fn(&mut serde_json::Value)) -> String {
@@ -577,7 +673,11 @@ mod tests {
     #[test]
     fn a_file_that_is_missing_or_too_large_is_refused() {
         let scratch = Scratch::new();
+        // A file that cannot be read is told apart from one that was read
+        // and is no snapshot.
         let missing = load(&scratch.0.join("missing.json")).unwrap_err();
+        assert!(matches!(missing, Refused::Unread(_)), "{missing:?}");
+        let missing = missing.to_string();
         assert!(
             missing.contains("No such file") || missing.contains("cannot find"),
             "{missing}"
@@ -586,10 +686,122 @@ mod tests {
         let path = scratch.0.join("huge.json");
         let file = fs::File::create(&path).unwrap();
         file.set_len(MAX_FILE + 1).unwrap();
+        let huge = load(&path).unwrap_err();
+        assert!(matches!(huge, Refused::Unusable(_)), "{huge:?}");
+        assert_eq!(huge.to_string(), "larger than 64 MiB, which no snapshot is");
+    }
+
+    #[test]
+    fn a_snapshot_that_an_editor_marked_as_utf_8_is_read() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let path = store.save(&target("site.test"), &full()).unwrap();
+        let saved = fs::read(&path).unwrap();
+        fs::write(&path, [b"\xef\xbb\xbf", saved.as_slice()].concat()).unwrap();
+
+        let (read_target, read) = load(&path).unwrap();
+        assert_eq!(read_target, target("site.test"));
+        assert_eq!(read, full());
+    }
+
+    #[test]
+    fn a_snapshot_that_would_not_be_read_back_is_not_written() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        // Scripts within what is read of them, of a character that takes
+        // six bytes in JSON for its one.
+        let mut visit = full();
+        visit.scripts = (0..12)
+            .map(|at| {
+                script(
+                    &format!("https://site.test/{at}.js"),
+                    &"\u{1}".repeat(1 << 20),
+                )
+            })
+            .collect();
+
+        let error = store.save(&target("site.test"), &visit).unwrap_err();
         assert_eq!(
-            load(&path).unwrap_err(),
-            "larger than 64 MiB, which no snapshot is"
+            error.to_string(),
+            "the snapshot comes to 72 MiB, and none of more than 64 MiB is read back"
         );
+        // Nothing is left of it, and an earlier snapshot would have stayed.
+        assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+
+        visit.scripts.truncate(10);
+        let path = store.save(&target("site.test"), &visit).unwrap();
+        assert_eq!(load(&path).unwrap().1, visit);
+    }
+
+    #[test]
+    fn a_snapshot_is_written_to_a_file_of_its_own_before_it_takes_its_place() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let site = target("site.test");
+
+        // Many visits to one target at once, as when it is listed twice:
+        // each writes its own file, and the last to finish is the one kept.
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20 {
+                        store.save(&site, &full()).unwrap();
+                    }
+                });
+            }
+        });
+        let left: Vec<String> = fs::read_dir(&scratch.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["site.test.json"]);
+        assert_eq!(load(&scratch.0.join("site.test.json")).unwrap().1, full());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_snapshot_is_not_written_through_a_link_that_someone_left() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let scratch = Scratch::new();
+        let kept = scratch.0.join("kept");
+        fs::create_dir(&kept).unwrap();
+        let victim = scratch.write("victim", "the user's own file");
+        // Links where a snapshot is known to be written, by anyone who may
+        // write to the directory: the name that was used for the unfinished
+        // file before, and the snapshot's own.
+        symlink(&victim, kept.join("site.test.json.part")).unwrap();
+        symlink(&victim, kept.join("site.test.json")).unwrap();
+
+        let store = Store::open(&kept).unwrap();
+        let path = store.save(&target("site.test"), &full()).unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "the user's own file");
+        // The link that was in the snapshot's place is replaced by the
+        // snapshot, which is a file for its owner alone.
+        let written = fs::symlink_metadata(&path).unwrap();
+        assert!(written.is_file());
+        assert_eq!(written.permissions().mode() & 0o777, 0o600);
+        assert_eq!(load(&path).unwrap().1, full());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_is_made_for_snapshots_is_for_its_owner_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let scratch = Scratch::new();
+        let made = scratch.0.join("a").join("b");
+        Store::open(&made).unwrap();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&made), 0o700);
+
+        // One that is there already is the user's to decide about.
+        let shared = scratch.0.join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        Store::open(&shared).unwrap();
+        assert_eq!(mode(&shared), 0o755);
     }
 
     #[test]
