@@ -1,5 +1,6 @@
 //! Visiting a target and recording what the server showed along the way.
 
+use std::borrow::Cow;
 use std::error::Error;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -93,6 +94,8 @@ pub struct Fetcher {
     /// names any.
     proxies: Proxies,
     timeout: Duration,
+    /// Whether certificates are taken as they come.
+    insecure: bool,
     scripts: bool,
     follow_apis: Option<usize>,
     deep: bool,
@@ -138,6 +141,7 @@ impl Fetcher {
             open: builder(&options, None, proxied).build()?,
             public_only,
             timeout: options.timeout,
+            insecure: options.insecure,
             scripts: options.scripts,
             follow_apis: options.follow_apis,
             deep: options.deep,
@@ -199,6 +203,12 @@ impl Fetcher {
             self.read_on(&visit, target, page)
         );
         snapshot.dns = dns;
+        // Said where it made a difference: of an answer that came over TLS.
+        snapshot.unverified = self.insecure
+            && snapshot
+                .hops
+                .iter()
+                .any(|hop| hop.url.starts_with("https://"));
         Ok(snapshot)
     }
 
@@ -385,6 +395,7 @@ async fn load(
         apis: None,
         probes: None,
         dns: None,
+        unverified: false,
     })
 }
 
@@ -573,9 +584,32 @@ fn redirect(response: &Response) -> Option<Url> {
     if !response.status().is_redirection() {
         return None;
     }
-    let location = response.headers().get(LOCATION)?.to_str().ok()?;
-    let next = response.url().join(location).ok()?;
+    let location = written(response.headers().get(LOCATION)?.as_bytes());
+    let next = response.url().join(&location).ok()?;
     matches!(next.scheme(), "http" | "https").then_some(next)
+}
+
+/// An address as a header gives it, in bytes, as text that an address can
+/// be read from.
+///
+/// Addresses are sent with letters beyond ASCII as they are, though they
+/// should not be, and browsers follow them. UTF-8 is read as the text it
+/// is, and has its letters written as `%XX` when the address is put
+/// together. In any other encoding it is the bytes that the server means,
+/// so each of those is written as `%XX` here.
+fn written(address: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(address) {
+        Ok(text) => Cow::Borrowed(text),
+        Err(_) => Cow::Owned(
+            address
+                .iter()
+                .map(|&byte| match byte.is_ascii() {
+                    true => char::from(byte).to_string(),
+                    false => format!("%{byte:02X}"),
+                })
+                .collect(),
+        ),
+    }
 }
 
 /// What was read of a body, as text. What is not text is kept as the
@@ -1202,6 +1236,71 @@ mod tests {
         let certificate = visit.certificate.expect("the certificate is kept");
         assert_eq!(certificate.common_name.as_deref(), Some("app.test"));
         assert_eq!(certificate.sans, ["app.test", "127.0.0.1"]);
+        // And the snapshot says that it was not verified.
+        assert!(visit.unverified);
+    }
+
+    #[tokio::test]
+    async fn a_visit_says_that_no_certificate_was_verified_only_where_one_came() {
+        let port = serve(|_| response("200 OK", &[], "plain")).await;
+
+        let insecurely = fetcher(Duration::from_secs(5), true)
+            .fetch(&Target::parse(&format!("http://127.0.0.1:{port}/")).unwrap())
+            .await
+            .unwrap();
+        assert!(!insecurely.unverified);
+
+        let securely = fetch(port, "/").await.unwrap();
+        assert!(!securely.unverified);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_an_address_with_letters_beyond_ascii_is_followed() {
+        let port = serve(|request| {
+            // The server sends each of these characters as one byte.
+            if request.starts_with("GET / ") {
+                // UTF-8, as most send it.
+                response(
+                    "302 Found",
+                    &[("Location", "/caf\u{c3}\u{a9}?q=\u{c3}\u{bc}")],
+                    "",
+                )
+            } else if request.starts_with("GET /caf%C3%A9?q=%C3%BC ") {
+                // And the encoding of older servers, which is not UTF-8.
+                response("302 Found", &[("Location", "/men\u{fc}")], "")
+            } else if request.starts_with("GET /men%FC ") {
+                response("200 OK", &[], "arrived")
+            } else {
+                response("404 Not Found", &[], "lost")
+            }
+        })
+        .await;
+
+        let visit = fetch(port, "/").await.unwrap();
+
+        assert_eq!(visit.body, "arrived");
+        let seen: Vec<(u16, &str)> = visit
+            .hops
+            .iter()
+            .map(|hop| {
+                (
+                    hop.status,
+                    hop.url.rsplit_once(&port.to_string()).unwrap().1,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [(302, "/"), (302, "/caf%C3%A9?q=%C3%BC"), (200, "/men%FC")]
+        );
+    }
+
+    #[test]
+    fn an_address_in_a_header_is_read_whatever_it_is_written_in() {
+        assert_eq!(written(b"/plain?x=1"), "/plain?x=1");
+        assert_eq!(written("/caf\u{e9}".as_bytes()), "/caf\u{e9}");
+        assert_eq!(written(b"/caf\xe9/\xff x"), "/caf%E9/%FF x");
+        assert_eq!(written(b""), "");
     }
 
     #[tokio::test]

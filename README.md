@@ -45,7 +45,7 @@ A target is a host, `host:port`, either of those with a path, or an `http` or
 `https` URL. A target without a scheme is scanned over HTTPS.
 
 ```
-zss github.com example.com:8443/app http://intranet.corp
+zss github.com example.com:8443/app http://example.org
 zss nextjs.org --explain                   # show the evidence
 zss -f sites.txt -o table                  # targets from a file, one row per technology
 zss -f - < sites.txt                       # targets from stdin
@@ -56,7 +56,8 @@ zss example.com --follow-apis              # also look at the API hosts its code
 zss example.com --deep                     # also see how it answers for a page that is not there
 zss example.com --no-dns                   # leave the DNS out of it
 zss localhost:3000                         # a site on your own machine
-zss staging.internal --insecure            # certificate cannot be verified
+zss wiki.corp.example --allow-private      # a site on your own network
+zss staging.example.com --insecure         # certificate cannot be verified
 zss example.com --rules my-rules.toml      # with rules of your own
 zss -f sites.txt --save-snapshots kept     # keep what the sites sent
 zss --replay kept                          # judge it again, without the network
@@ -71,12 +72,12 @@ a comment.
 | Option | Default | Meaning |
 |---|---|---|
 | `-f, --file <PATH>` | | Read more targets from a file; `-` reads stdin |
-| `-t, --timeout <SECONDS>` | 10 | Time allowed per attempt for a target: its redirects, its page, the page's scripts, the hosts followed from it and the missing pages asked for |
+| `-t, --timeout <SECONDS>` | 10 | Time allowed per attempt for a target: its redirects, its page, the page's scripts, the hosts followed from it and the missing pages asked for. At most 86400, which is a day |
 | `-r, --retries <N>` | 1 | Extra attempts for a target that cannot be reached |
 | `-j, --concurrency <N>` | 16 | Targets scanned at the same time |
 | `-m, --min-confidence <PERCENT>` | 50 | Leave out technologies less likely than this |
 | `-e, --explain` | | List the evidence behind each technology |
-| `-k, --insecure` | | Scan sites whose certificate cannot be verified as well |
+| `-k, --insecure` | | Scan sites whose certificate cannot be verified as well. No certificate is verified then, and the report of a site that was reached over TLS carries a note that says so |
 | `--no-scripts` | | Read the page only, without fetching the scripts it loads |
 | `--follow-apis` | | Also visit the API hosts that the site's code calls (see [API hosts](#api-hosts)) |
 | `--follow-limit <N>` | 3 | Most API hosts followed from one site; needs `--follow-apis` |
@@ -235,9 +236,12 @@ Without `--deep` the same site shows React and jQuery and no backend at all.
     first three parts is `api`, `graphql`, `gql`, `rest`, `rpc` or `wp-json`,
     or a version such as `v2` that is not a version of files
     (`/assets/v4/…`).
-  - At most 3 such paths are asked under, the named ones first.
+  - At most 3 such paths are asked under: first the ones that are named for
+    what they are, then `/api`, then the ones that are only a version.
   - `/api` is tried even when nothing names it, being where an API usually
-    is, unless the code already names 3 others.
+    is, unless the code already names 3 paths for what they are. A version
+    alone does not take its place: `/v1`, `/v2` and `/v3` in the code leave
+    room for `/v1` and `/v2` beside it.
 - With `--follow-apis`, each host that was followed and answered is asked for
   `/zss-missing-page` as well. An API with nothing at its front page usually
   says more here.
@@ -574,9 +578,12 @@ against what you know.
   and the missing pages that were asked for. It cannot ask for more, which is
   why `--follow-apis` and `--deep` are refused with `--replay`: to see the
   hosts of a site or its error pages, scan it with those options.
-- A replay goes by what the DNS said when the snapshot was taken. A snapshot
-  from before zss asked the DNS holds none of that and is read as before;
-  scan the site again to have it.
+- A replay goes by what the DNS said when the snapshot was taken, and cannot
+  leave it out afterwards: `--no-dns` is refused with `--replay` as well. A
+  snapshot from before zss asked the DNS holds none of that and is read as
+  before; scan the site again to have it.
+- A snapshot taken with `--insecure` says that no certificate was verified,
+  and its replay carries the same note as the scan did.
 - A replayed report is the report the scan gave, as long as the rules are the
   same: the certificate's `days_left`, for one, is as it was on the day of the
   scan.
@@ -648,6 +655,12 @@ nothing of it, so it counts neither way.
 - A result is scored against the site with the same target. Results of sites
   the file does not name are counted and left alone, and so are sites of the
   file that were not asked for.
+- A site is scored once. When there are several results of it, as when a
+  target is listed twice or a snapshot is replayed twice, the first counts
+  and the rest are counted and left out.
+- A result that is an error is listed with its reason, whether the file
+  names its target or not: a site that could not be scanned, a file that is
+  no snapshot.
 - Without targets, the sites of the file are what is scanned. With
   `--replay`, saved snapshots are scored, and nothing is requested.
 
@@ -739,7 +752,8 @@ directory with no snapshots in it, is a usage error.
 
 When a snapshot cannot be saved, the scan it belongs to still counts: its
 report carries a note with the reason, the results are printed, and `zss` then
-exits with 2.
+exits with 2, naming one such snapshot and the reason, since a scorecard
+shows no notes.
 
 ## Output formats
 

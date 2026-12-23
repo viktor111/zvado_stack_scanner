@@ -1,8 +1,7 @@
 //! Scanning a target: visiting it, then working out what it runs on.
 
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use reqwest::{StatusCode, Url};
@@ -371,6 +370,13 @@ impl Report {
         if let Some(apis) = &snapshot.apis {
             notes.extend(api_notes(apis));
         }
+        if snapshot.unverified {
+            notes.push(
+                "the certificate was not verified (--insecure), so the answer may be from \
+                 someone other than the site"
+                    .to_string(),
+            );
+        }
         notes.extend(dns_note(&snapshot));
 
         let (technologies, hidden) = likely(detect::detect(rules, &snapshot), min_confidence);
@@ -453,7 +459,7 @@ pub struct Scanner {
     /// Where to keep what each visit showed, when that was asked for.
     store: Option<Store>,
     /// How many snapshots could not be kept there.
-    unsaved: AtomicUsize,
+    unsaved: Mutex<Vec<(String, String)>>,
     options: Options,
 }
 
@@ -468,14 +474,18 @@ impl Scanner {
             fetcher,
             rules,
             store,
-            unsaved: AtomicUsize::new(0),
+            unsaved: Mutex::new(Vec::new()),
             options,
         }
     }
 
-    /// How many of the visits made so far could not be saved.
-    pub fn unsaved(&self) -> usize {
-        self.unsaved.load(Ordering::SeqCst)
+    /// The visits made so far that could not be saved: for each its target,
+    /// and why.
+    pub fn unsaved(&self) -> Vec<(String, String)> {
+        self.unsaved
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub async fn scan(&self, target: &Target) -> Report {
@@ -490,7 +500,10 @@ impl Scanner {
                     let mut report =
                         Report::of(target, snapshot, &self.rules, self.options.min_confidence);
                     if let Some(error) = unsaved {
-                        self.unsaved.fetch_add(1, Ordering::SeqCst);
+                        self.unsaved
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push((target.to_string(), error.to_string()));
                         report
                             .notes
                             .push(format!("the snapshot could not be saved: {error}"));
@@ -849,7 +862,7 @@ mod tests {
         let live = scanner.scan(&target(port, "/")).await;
 
         assert_eq!(names(&live), ["React", "Vite", "nginx"]);
-        assert_eq!(scanner.unsaved(), 0);
+        assert!(scanner.unsaved().is_empty());
         assert!(live.notes.is_empty(), "{:?}", live.notes);
         let files = store::files(&scratch.0).unwrap();
         assert_eq!(
@@ -917,7 +930,13 @@ mod tests {
             "{:?}",
             report.notes
         );
-        assert_eq!(scanner.unsaved(), 1);
+        let unsaved = scanner.unsaved();
+        assert_eq!(unsaved.len(), 1);
+        assert_eq!(unsaved[0].0, report.target);
+        assert_eq!(
+            format!("the snapshot could not be saved: {}", unsaved[0].1),
+            report.notes[0]
+        );
     }
 
     #[tokio::test]
@@ -931,7 +950,7 @@ mod tests {
         let report = scanner.scan(&target(port, "/")).await;
 
         assert!(report.error.is_some());
-        assert_eq!(scanner.unsaved(), 0);
+        assert!(scanner.unsaved().is_empty());
         assert!(store::files(&scratch.0).unwrap().is_empty());
     }
 
@@ -1556,6 +1575,27 @@ mod tests {
             ]
         );
         assert!(notes(Dns::default(), &[("api.site.test", Dns::default())]).is_empty());
+    }
+
+    #[test]
+    fn a_visit_that_verified_no_certificate_is_noted() {
+        let target = Target::parse("www.site.test").unwrap();
+        let mut visit = snapshot(&[("server", "nginx")], "");
+        assert!(
+            Report::of(&target, visit.clone(), &Rules::built_in(), 50)
+                .notes
+                .is_empty()
+        );
+
+        visit.unverified = true;
+        let report = Report::of(&target, visit, &Rules::built_in(), 50);
+        assert_eq!(
+            report.notes,
+            [
+                "the certificate was not verified (--insecure), so the answer may be from \
+                 someone other than the site"
+            ]
+        );
     }
 
     #[test]

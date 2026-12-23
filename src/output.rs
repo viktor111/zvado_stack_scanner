@@ -683,7 +683,7 @@ pub fn scorecard(card: &Scorecard, style: Style) -> String {
             ));
         }
     }
-    for unscored in &card.unscored {
+    for unscored in card.unscored.iter().chain(&card.failed) {
         lines.push((
             span("error", bad),
             [
@@ -740,6 +740,13 @@ fn sums(card: &Scorecard, explained: bool) -> String {
         1 => text.push_str("; 1 result is of a site it does not name"),
         unnamed => text.push_str(&format!(
             "; {unnamed} results are of sites it does not name"
+        )),
+    }
+    match card.repeated {
+        0 => {}
+        1 => text.push_str("; 1 result repeats a site and was left out"),
+        repeated => text.push_str(&format!(
+            "; {repeated} results repeat a site and were left out"
         )),
     }
     text.push('\n');
@@ -2046,6 +2053,45 @@ other.test                       CDN       Cloudflare             99%
              error   down.test              timed out after 10s\n\
              \n\
              0 of 1 sites in known.toml scored\n"
+        );
+    }
+
+    #[test]
+    fn a_scorecard_shows_every_error_and_says_what_was_left_out() {
+        let known = Known::parse(
+            "known.toml",
+            "[[site]]\ntarget = \"site.test\"\nruns = [\"React\"]\n",
+            &Rules::built_in(),
+        )
+        .unwrap();
+        let site = || report_with("site.test", vec![detection("React", Frontend, None, 96)]);
+        let mut broken = report_with("kept/broken.json", Vec::new());
+        broken.error = Some("not a snapshot: EOF while parsing a value".into());
+        let card = Scorecard::of(&known, &[site(), broken, site()], &Rules::built_in());
+
+        assert_eq!(
+            scorecard(&card, PLAIN),
+            "TECHNOLOGY  KNOWN  FOUND  MISSED  UNSEEN  WRONG  UNLISTED\n\
+             React           1      1       -       -      -         -\n\
+             \n\
+             RESULT  TARGET            TECHNOLOGY  DETAIL\n\
+             error   kept/broken.json              not a snapshot: EOF while parsing a value\n\
+             \n\
+             1 of 1 sites in known.toml scored; 1 result is of a site it does not name; \
+             1 result repeats a site and was left out\n\
+             1 of 1 known technologies found (100%)\n\
+             0 that should show were missed, and 0 were out of sight as marked\n\
+             0 of 0 known not to be there were found\n"
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(&scorecard_json(&card)).unwrap();
+        assert_eq!(parsed["repeated"], 1);
+        assert_eq!(
+            parsed["failed"],
+            serde_json::json!([{
+                "target": "kept/broken.json",
+                "error": "not a snapshot: EOF while parsing a value",
+            }])
         );
     }
 

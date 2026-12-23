@@ -57,6 +57,11 @@ pub struct Snapshot {
     /// What the DNS says of the host that sent the page, when it was asked.
     #[serde(default)]
     pub dns: Option<Dns>,
+    /// Whether the visit took certificates as they came, without verifying
+    /// them, and an answer came over TLS. Said of the visit as a whole, in
+    /// the snapshot of its page.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 /// What the DNS says of a host and of the address a page came from.

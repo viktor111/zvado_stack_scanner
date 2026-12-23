@@ -236,6 +236,12 @@ pub struct Scorecard {
     pub unscored: Vec<Unscored>,
     /// How many results were of sites the file does not name.
     pub unnamed: usize,
+    /// Of those, the ones that are errors: a target the file does not name
+    /// that could not be scanned, a file that is no snapshot.
+    pub failed: Vec<Unscored>,
+    /// How many results were of a site that an earlier result was of. The
+    /// first for a site is the one that counts.
+    pub repeated: usize,
     pub totals: Totals,
     /// The technologies that are known of or were found at some site, in the
     /// order of the rules.
@@ -268,15 +274,33 @@ impl Scorecard {
             scored: 0,
             unscored: Vec::new(),
             unnamed: 0,
+            failed: Vec::new(),
+            repeated: 0,
             totals: Totals::default(),
             technologies: Vec::new(),
             findings: Vec::new(),
         };
+        let mut seen = HashSet::new();
         for report in reports {
             let Some(site) = sites.get(&report.target) else {
                 card.unnamed += 1;
+                // Nothing is scored here, and the run still counts as one
+                // in which something could not be scanned, so the reason
+                // is kept to be shown.
+                if let Some(error) = &report.error {
+                    card.failed.push(Unscored {
+                        target: report.target.clone(),
+                        error: error.clone(),
+                    });
+                }
                 continue;
             };
+            // A site that is listed twice, or whose snapshot is replayed
+            // twice, is still one site.
+            if !seen.insert(report.target.as_str()) {
+                card.repeated += 1;
+                continue;
+            }
             match &report.error {
                 Some(error) => card.unscored.push(Unscored {
                     target: report.target.clone(),
@@ -773,6 +797,57 @@ mod tests {
 
         assert_eq!((card.scored, card.unnamed), (0, 2));
         assert!(card.findings.is_empty() && card.technologies.is_empty());
+        assert!(card.failed.is_empty());
+    }
+
+    #[test]
+    fn a_result_that_is_an_error_is_kept_with_its_reason_whatever_it_is_of() {
+        let known = known(A_SITE);
+        // A file that is no snapshot, and a target the file does not name.
+        let mut broken = report_with("kept/broken.json", Vec::new());
+        broken.error = Some("not a snapshot: EOF while parsing a value".into());
+        let mut down = report_with("other.test", Vec::new());
+        down.error = Some("timed out after 10s".into());
+        let fine = report_with("more.test", Vec::new());
+
+        let card = score(&known, &[broken, down, fine]);
+
+        assert_eq!((card.scored, card.unnamed), (0, 3));
+        assert!(card.unscored.is_empty());
+        assert_eq!(
+            card.failed,
+            [
+                Unscored {
+                    target: "kept/broken.json".into(),
+                    error: "not a snapshot: EOF while parsing a value".into(),
+                },
+                Unscored {
+                    target: "other.test".into(),
+                    error: "timed out after 10s".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_site_that_has_several_results_is_scored_once() {
+        let known = known(A_SITE);
+        let found = || report_with("site.test", vec![detection("Vue.js", Frontend, None, 95)]);
+        let once = score(&known, &[found()]);
+
+        let card = score(&known, &[found(), found(), found()]);
+
+        assert_eq!((card.sites, card.scored, card.repeated), (1, 1, 2));
+        assert_eq!(card.totals, once.totals);
+        assert_eq!(card.findings, once.findings);
+        assert_eq!(once.repeated, 0);
+
+        // The first is the one that counts, also when it is an error.
+        let mut down = found();
+        down.error = Some("timed out after 10s".into());
+        let card = score(&known, &[down, found()]);
+        assert_eq!((card.scored, card.repeated), (0, 1));
+        assert_eq!(card.unscored.len(), 1);
     }
 
     #[test]

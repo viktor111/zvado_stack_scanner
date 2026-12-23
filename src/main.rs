@@ -44,6 +44,11 @@ const DEFAULT_WIDTH: usize = 80;
 /// Longest piece of a rejected target quoted in an error message.
 const MAX_QUOTED_TARGET: usize = 80;
 
+/// Longest time that may be allowed for a target, in seconds: a day. No
+/// scan is meant to take that long, and a number without bound could not be
+/// counted on from now.
+const MAX_TIMEOUT: u64 = 24 * 60 * 60;
+
 /// Scan websites and report the stack each appears to run on: frontend and
 /// backend frameworks, CMS, build tool, web server, hosting and CDN, each
 /// with a confidence score.
@@ -71,7 +76,7 @@ struct Cli {
 
     /// Seconds allowed per attempt for a target: its redirects, its page,
     /// the page's scripts, and whatever else is asked of it
-    #[arg(short, long, default_value_t = 10, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(short, long, default_value_t = 10, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=MAX_TIMEOUT))]
     timeout: u64,
 
     /// Extra attempts for a target that cannot be reached
@@ -200,7 +205,7 @@ async fn run(cli: Cli) -> Result<bool> {
         Some(file) => Some(load_known(file, &rules)?),
         None => None,
     };
-    let mut unsaved = 0;
+    let mut unsaved = Vec::new();
     let reports = if cli.replay.is_empty() {
         let scanner = scanner(&cli, rules.clone())?;
         let reports = scan(&cli, known.as_ref(), scanner.clone()).await?;
@@ -219,7 +224,9 @@ async fn run(cli: Cli) -> Result<bool> {
     let rendered = match (&known, cli.output) {
         (Some(known), format) => {
             let card = Scorecard::of(known, &reports, &rules);
-            if card.scored == 0 && card.unscored.is_empty() {
+            // Results that are errors are shown with their reasons, also
+            // when they are all there is.
+            if card.scored == 0 && card.unscored.is_empty() && card.failed.is_empty() {
                 bail!("none of the results is of a site that {} names", known.file);
             }
             holds = card.holds();
@@ -247,11 +254,15 @@ async fn run(cli: Cli) -> Result<bool> {
         Err(error) => return Err(error).context("cannot write the results"),
     }
 
-    // The reports say which, and why.
-    match unsaved {
-        0 => {}
-        1 => bail!("1 snapshot could not be saved"),
-        count => bail!("{count} snapshots could not be saved"),
+    // The reports say which, and why. A scorecard takes their place, so
+    // one is named here.
+    match unsaved.as_slice() {
+        [] => {}
+        [(target, reason)] => bail!("the snapshot of {target} could not be saved: {reason}"),
+        [(target, reason), ..] => bail!(
+            "{} snapshots could not be saved, that of {target} among them: {reason}",
+            unsaved.len()
+        ),
     }
     Ok(holds && reports.iter().all(|report| report.error.is_none()))
 }
@@ -527,6 +538,9 @@ mod tests {
         for args in [
             ["site.test", "--min-confidence", "101"],
             ["site.test", "--timeout", "0"],
+            // More seconds than can be counted on from now.
+            ["site.test", "--timeout", "18446744073709551615"],
+            ["site.test", "--timeout", "86401"],
             ["site.test", "--concurrency", "0"],
         ] {
             assert_eq!(
@@ -538,6 +552,10 @@ mod tests {
         assert_eq!(
             parse(&["site.test", "--output", "xml"]).err(),
             Some(ErrorKind::InvalidValue)
+        );
+        assert_eq!(
+            parse(&["site.test", "--timeout", "86400"]).unwrap().timeout,
+            86400
         );
     }
 

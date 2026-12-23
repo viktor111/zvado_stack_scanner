@@ -692,6 +692,28 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_keeps_that_no_certificate_was_verified() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let mut visit = full();
+
+        // Nothing is written of it where there is nothing to say, so that
+        // the files stay as they were.
+        let path = store.save(&target("site.test"), &visit).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("unverified"));
+        assert!(!load(&path).unwrap().1.unverified);
+
+        visit.unverified = true;
+        let path = store.save(&target("site.test"), &visit).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("\"unverified\": true")
+        );
+        assert_eq!(load(&path).unwrap().1, visit);
+    }
+
+    #[test]
     fn a_snapshot_that_an_editor_marked_as_utf_8_is_read() {
         let scratch = Scratch::new();
         let store = Store::open(&scratch.0).unwrap();

@@ -40,6 +40,7 @@ pub fn snapshot(headers: &[(&str, &str)], body: &str) -> Snapshot {
         apis: None,
         probes: None,
         dns: None,
+        unverified: false,
     }
 }
 
