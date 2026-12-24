@@ -11,7 +11,7 @@ use crate::cert::CertInfo;
 use crate::detect::{self, Detection};
 use crate::fetch::Fetcher;
 use crate::rules::Rules;
-use crate::snapshot::{Apis, Dns, Followed, Outcome, Probe, Snapshot};
+use crate::snapshot::{Apis, Dns, Followed, Hop, Outcome, Probe, Snapshot};
 use crate::store::Store;
 use crate::target::Target;
 use crate::text;
@@ -201,6 +201,18 @@ fn likely(all: Vec<Detection>, min_confidence: u8) -> (Vec<Detection>, usize) {
     (likely, hidden)
 }
 
+/// Whether `answer` is a challenge that Cloudflare set in front of the site,
+/// and not an answer of the site's: a page whose script a browser runs to be
+/// let through, which nothing that only reads the page gets past.
+///
+/// Cloudflare marks every such answer with this header, whichever kind of
+/// challenge it is, for clients to tell it by.
+fn challenged(answer: &Hop) -> bool {
+    answer.headers.iter().any(|(name, value)| {
+        name == "cf-mitigated" && value.trim().eq_ignore_ascii_case("challenge")
+    })
+}
+
 /// What the reader should know about the hosts that were not followed.
 fn api_notes(apis: &Apis) -> Vec<String> {
     let mut notes = Vec::new();
@@ -348,11 +360,18 @@ impl Report {
         let page = snapshot.page();
         let mut notes = Vec::new();
         if page.status >= 400 {
-            notes.push(format!(
-                "the server answered {}, so this describes an error page, which may come \
-                 from something in front of the site rather than the site itself",
-                status_line(page.status)
-            ));
+            notes.push(match challenged(page) {
+                true => format!(
+                    "Cloudflare answered {} with a challenge that only a browser gets past, \
+                     so the site behind it was not reached and what it runs on does not show",
+                    status_line(page.status)
+                ),
+                false => format!(
+                    "the server answered {}, so this describes an error page, which may come \
+                     from something in front of the site rather than the site itself",
+                    status_line(page.status)
+                ),
+            });
         }
         notes.extend(snapshot.incomplete.clone());
         match snapshot.script_count.map_or(0, |count| count.refused) {
@@ -702,6 +721,49 @@ mod tests {
             "{}",
             report.notes[0]
         );
+    }
+
+    #[test]
+    fn a_challenge_for_browsers_is_said_to_be_one() {
+        let notes = |status: u16, headers: &[(&str, &str)]| {
+            let mut visit = snapshot(headers, "<title>Just a moment...</title>");
+            visit.hops[0].status = status;
+            Report::of(
+                &Target::parse("site.test").unwrap(),
+                visit,
+                &Rules::built_in(),
+                50,
+            )
+            .notes
+        };
+
+        let challenge = [("server", "cloudflare"), ("cf-mitigated", "challenge")];
+        assert_eq!(
+            notes(403, &challenge),
+            [
+                "Cloudflare answered 403 Forbidden with a challenge that only a browser gets \
+                 past, so the site behind it was not reached and what it runs on does not show"
+            ]
+        );
+        // Whatever status it comes with, and however the header is written.
+        assert!(
+            notes(503, &[("cf-mitigated", " Challenge ")])[0]
+                .starts_with("Cloudflare answered 503 Service Unavailable with a challenge"),
+        );
+
+        // Any other refusal by Cloudflare is an error page like the rest.
+        for other in [
+            &[("server", "cloudflare")][..],
+            &[("server", "cloudflare"), ("cf-mitigated", "block")],
+            &[("x-cf-mitigated", "challenge")],
+        ] {
+            assert!(
+                notes(403, other)[0].starts_with("the server answered 403 Forbidden"),
+                "{other:?}"
+            );
+        }
+        // A page that arrived is not noted, whatever it claims.
+        assert!(notes(200, &challenge).is_empty());
     }
 
     #[test]

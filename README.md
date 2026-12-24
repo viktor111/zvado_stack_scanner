@@ -736,7 +736,9 @@ zss --score accuracy/known.toml --replay accuracy/snapshots
 
 A page that answers with an error status, such as 403 or 404, counts as
 scanned. Its report carries a note, because what was examined is the error
-page, which may come from a firewall or CDN in front of the site.
+page, which may come from a firewall or CDN in front of the site. When it is
+a challenge that Cloudflare sets for browsers, the note says so: `zss` runs
+no script and does not get past one, so the site behind it was not reached.
 
 An API host that could not be reached does not change the exit code: the
 target was scanned, and the card says what became of the host. The same goes
