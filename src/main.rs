@@ -1,6 +1,7 @@
 //! Scans websites and reports the technology stack they appear to run on.
 
 mod apis;
+mod browser;
 mod cert;
 mod clearance;
 mod detect;
@@ -32,6 +33,7 @@ use reqwest::Url;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::browser::Browser;
 use crate::fetch::Fetcher;
 use crate::output::Style;
 use crate::rules::Rules;
@@ -134,6 +136,14 @@ struct Cli {
     /// got by getting past it, and scan the site with that
     #[arg(long, conflicts_with = "replay")]
     clearance: bool,
+
+    /// When Cloudflare answers with a challenge that only a browser gets
+    /// past, have the browser at this address open the page, wait for the
+    /// challenge to be got past there, and read the page from the browser.
+    /// The address is that of a browser's remote debugging port, as in
+    /// 127.0.0.1:9222. With --clearance, that is tried first
+    #[arg(long, value_name = "ADDRESS", conflicts_with = "replay")]
+    browser: Option<String>,
 
     /// Leave the DNS out of it. Otherwise it is asked what the host is an
     /// alias for, whose name servers answer for its domain and what its
@@ -374,6 +384,10 @@ fn scanner(cli: &Cli, rules: Arc<Rules>) -> Result<Arc<Scanner>> {
 /// Scans the targets `cli` names, returning a report for each entry in the
 /// order given.
 async fn scan(cli: &Cli, known: Option<&Known>, scanner: Arc<Scanner>) -> Result<Vec<Report>> {
+    let browser = match &cli.browser {
+        Some(address) => Some(Browser::at(address).map_err(anyhow::Error::msg)?),
+        None => None,
+    };
     let entries = collect_entries(cli, known)?;
     let concurrency = usize::try_from(cli.concurrency)
         .unwrap_or(usize::MAX)
@@ -401,18 +415,69 @@ async fn scan(cli: &Cli, known: Option<&Known>, scanner: Arc<Scanner>) -> Result
 
     // Whoever is asked is asked when the scans are over, about one site at
     // a time, so that no question comes in the middle of another.
-    if cli.clearance {
-        let mut input = io::stdin().lock();
+    if cli.clearance || browser.is_some() {
         let mut output = io::stderr();
         for (target, report) in &mut reports {
-            if let Some(target) = target {
+            let Some(target) = target else {
+                continue;
+            };
+            if cli.clearance {
+                let mut input = io::stdin().lock();
                 pass_challenge(&scanner, target, report, &mut input, &mut output)
                     .await
                     .context("cannot ask at the terminal")?;
             }
+            // What the clearance did not get past is left to the browser.
+            if let Some(browser) = &browser {
+                read_from_browser(&scanner, browser, target, report, &mut output)
+                    .await
+                    .context("cannot write to the terminal")?;
+            }
         }
     }
     Ok(reports.into_iter().map(|(_, report)| report).collect())
+}
+
+/// When what answered for `target` was a challenge that only a browser gets
+/// past, has `browser` open the page, where whoever sits at it gets past
+/// the challenge, and scans the target by what the browser then got.
+/// `report` becomes the report of that scan. When the browser gets no page
+/// that is no challenge, the report stays as it is.
+async fn read_from_browser(
+    scanner: &Scanner,
+    browser: &Browser,
+    target: &Target,
+    report: &mut Report,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    if !report.challenged {
+        return Ok(());
+    }
+    writeln!(
+        output,
+        "{}: Cloudflare answered with a challenge that only a browser gets past.",
+        text::clean(&report.target)
+    )?;
+    writeln!(
+        output,
+        "  The browser at {} opens the page. Get past the challenge there if one shows: \
+         zss goes on when the page has come, and waits {} for it.",
+        browser.address(),
+        browser::spell(browser.patience())
+    )?;
+    let seen = scanner.scan_seen(target, browser).await;
+    match &seen.error {
+        Some(error) => writeln!(
+            output,
+            "  {}, so the report stays as it was",
+            text::clean(error)
+        )?,
+        None => {
+            writeln!(output, "  the page was read from the browser")?;
+            *report = seen;
+        }
+    }
+    Ok(())
 }
 
 /// When what answered for `target` was a challenge that only a browser gets
@@ -773,6 +838,144 @@ mod tests {
             "{:?}",
             report.notes
         );
+    }
+
+    /// A browser that has got `target`'s page, which says that it runs on
+    /// nginx and PHP, after `wait`. Until then it shows a challenge.
+    async fn a_browser_past_the_challenge(
+        target: &Target,
+        wait: Duration,
+    ) -> (Browser, Arc<std::sync::Mutex<browser::tests::Asked>>) {
+        use browser::tests::{
+            NOW, Play, answered, asked_for, browser_playing, finished, held, loaded,
+        };
+        use serde_json::json;
+        let page = target.url.as_str();
+        browser_playing(Play {
+            then: vec![
+                (NOW, asked_for("FIRST", "Document", "MAIN", page)),
+                (
+                    NOW,
+                    answered(
+                        "FIRST",
+                        "Document",
+                        "MAIN",
+                        page,
+                        403,
+                        json!({ "cf-mitigated": "challenge" }),
+                    ),
+                ),
+                (NOW, loaded()),
+                (wait, asked_for("PAGE", "Document", "MAIN", page)),
+                (
+                    NOW,
+                    answered(
+                        "PAGE",
+                        "Document",
+                        "MAIN",
+                        page,
+                        200,
+                        json!({ "Server": "nginx", "X-Powered-By": "PHP/8.2.1" }),
+                    ),
+                ),
+                (NOW, finished("PAGE")),
+                (NOW, loaded()),
+            ],
+            held: held(&[("PAGE", "<p>the site</p>")]),
+            ..Play::default()
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_site_behind_a_challenge_is_read_from_a_browser() {
+        let (target, _) = challenged_site().await;
+        let scanner = a_scanner();
+        let mut report = scanner.scan(&target).await;
+        assert!(report.challenged);
+        let (browser, _) = a_browser_past_the_challenge(&target, Duration::from_millis(200)).await;
+        let mut shown = Vec::new();
+
+        read_from_browser(&scanner, &browser, &target, &mut report, &mut shown)
+            .await
+            .unwrap();
+
+        assert!(!report.challenged);
+        assert_eq!(report.status, Some(200));
+        assert_eq!(found(&report), ["PHP", "nginx"]);
+        assert_eq!(
+            report.notes,
+            [
+                "the page and its scripts were read from a browser (--browser), and what else \
+                 is here zss asked for itself"
+            ]
+        );
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(
+            shown.contains(&format!(
+                "The browser at {} opens the page.",
+                browser.address()
+            )),
+            "{shown}"
+        );
+        assert!(shown.contains("waits 5 minutes for it"), "{shown}");
+        assert!(
+            shown.ends_with("  the page was read from the browser\n"),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_in_which_nobody_gets_past_leaves_the_report_as_it_is() {
+        let (target, _) = challenged_site().await;
+        let scanner = a_scanner();
+        let mut report = scanner.scan(&target).await;
+        // The page would come after a minute. Nobody is waited for that long.
+        let (browser, _) = a_browser_past_the_challenge(&target, Duration::from_secs(60)).await;
+        let browser = browser.waiting(Duration::from_millis(200));
+        let mut shown = Vec::new();
+
+        read_from_browser(&scanner, &browser, &target, &mut report, &mut shown)
+            .await
+            .unwrap();
+
+        assert!(report.challenged);
+        assert_eq!(found(&report), ["Cloudflare"]);
+        let shown = String::from_utf8(shown).unwrap();
+        assert!(
+            shown.ends_with(
+                "  the challenge was not got past in the browser within 200 ms, so the report \
+                 stays as it was\n"
+            ),
+            "{shown}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_browser_is_left_alone_for_a_site_that_was_not_challenged() {
+        let port = testing::serve(|_| testing::response("200 OK", &[], "<p>hello</p>")).await;
+        let target = testing::target(port, "/");
+        let scanner = a_scanner();
+        let mut report = scanner.scan(&target).await;
+        let (browser, asked) = a_browser_past_the_challenge(&target, Duration::ZERO).await;
+        let mut shown = Vec::new();
+
+        read_from_browser(&scanner, &browser, &target, &mut report, &mut shown)
+            .await
+            .unwrap();
+
+        assert!(shown.is_empty());
+        assert!(asked.lock().unwrap().paths.is_empty());
+    }
+
+    #[test]
+    fn a_browser_is_named_by_where_it_answers() {
+        let cli = parse(&["site.test", "--browser", "127.0.0.1:9222"]).unwrap();
+        assert_eq!(cli.browser.as_deref(), Some("127.0.0.1:9222"));
+        assert!(parse(&["site.test"]).unwrap().browser.is_none());
+        assert!(parse(&["site.test", "--browser"]).is_err());
+        // A replay asks for no page that a browser could open.
+        assert!(parse(&["--replay", "kept", "--browser", "127.0.0.1:9222"]).is_err());
     }
 
     #[tokio::test]

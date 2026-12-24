@@ -62,6 +62,7 @@ zss example.com --follow-apis              # also look at the API hosts its code
 zss example.com --deep                     # also see how it answers for a page that is not there
 zss example.com --no-dns                   # leave the DNS out of it
 zss example.com --clearance                # get past a Cloudflare challenge yourself, and go on
+zss example.com --browser 127.0.0.1:9222   # or have zss read the page from your browser
 zss localhost:3000                         # a site on your own machine
 zss wiki.corp.example --allow-private      # a site on your own network
 zss staging.example.com --insecure         # certificate cannot be verified
@@ -91,6 +92,7 @@ a comment.
 | `--deep` | | Also ask the site for pages that are not there, and read how it refuses (see [Missing pages](#missing-pages)) |
 | `--no-dns` | | Do not ask the DNS about the hosts that are visited (see [Names and addresses](#names-and-addresses)) |
 | `--clearance` | | When Cloudflare answers with a challenge for browsers, pause and ask for what a browser got by getting past it (see [Challenges](#challenges)) |
+| `--browser <ADDRESS>` | | When Cloudflare answers with a challenge, have the browser whose debugging port is at this address open the page, and read it from there (see [Challenges](#challenges)) |
 | `--allow-private` | | Let a public site lead the scan to private addresses (see [Private addresses](#private-addresses)) |
 | `-A, --user-agent <STRING>` | `zss/<version>` | What to send as the User-Agent header |
 | `--rules <PATH>` | | Read more rules from a TOML file (see [Rules](#rules)); may be given more than once |
@@ -393,8 +395,8 @@ script, so that page is all it gets, and the report says so:
 ```
 │ Note      Cloudflare answered 403 Forbidden with a challenge that only a     │
 │           browser gets past, so the site behind it was not reached and what  │
-│           it runs on does not show (--clearance passes on what a browser     │
-│           got by getting past it)                                            │
+│           it runs on does not show (--clearance and --browser let a browser  │
+│           of yours get past it)                                              │
 ```
 
 With `--clearance`, `zss` pauses at such a site and asks you for what your
@@ -433,9 +435,55 @@ example.com: Cloudflare answered with a challenge that only a browser gets past.
   clearance was not taken. You are then asked again, up to three times, in
   case it was the wrong one.
 - You are asked when the scans are over, about one site at a time. That needs
-  a terminal, so `--clearance` is a usage error without one, and it is
-  refused with `--replay`, which makes no requests.
+  a terminal, so `--clearance` is a usage error without one. Like
+  `--browser`, it is refused with `--replay`, which makes no requests.
 - A clearance lasts as long as the site lets it, often half an hour.
+
+A site that tells a browser by more than that does not take a clearance from
+`zss`. For those, `--browser` has a browser of yours open the page. You get
+past the challenge in it, and `zss` reads from the browser what the page
+sent:
+
+```
+# where the browser is
+chrome --remote-debugging-port=9222 --user-data-dir=/tmp/zss-browser
+ssh -R 9222:localhost:9222 that-machine    # when zss runs on another machine
+
+# where zss runs
+$ zss example.com --browser 127.0.0.1:9222
+example.com: Cloudflare answered with a challenge that only a browser gets past.
+  The browser at 127.0.0.1:9222 opens the page. Get past the challenge there if one shows: zss goes on when the page has come, and waits 5 minutes for it.
+  the page was read from the browser
+```
+
+- It works with Chrome and the browsers built on it, which answer at that
+  port when they are started with `--remote-debugging-port`. Chrome wants a
+  profile directory of its own for that, which `--user-data-dir` gives it.
+- `zss` opens a tab of its own, reads what the network brought to that tab,
+  and closes it: every response on the way to the page with its headers, the
+  page, and the scripts that the page loaded. It looks at no other tab and
+  runs nothing in the page.
+- Often no challenge shows at all, because the page is asked for by a browser
+  at your own address. When one shows, `zss` waits five minutes for the page
+  behind it.
+- The page and its scripts are then the browser's. The certificate, what the
+  DNS says, and with `--follow-apis` and `--deep` the other requests are
+  still `zss`'s own, from its own machine, and a site behind a challenge may
+  answer those with the challenge. The report notes that the page was read
+  from a browser, and a snapshot keeps it.
+- Only a site that answered with a challenge is opened in the browser. With
+  `--clearance` as well, you are asked for the clearance first, and the
+  browser opens what that did not get past.
+- Whoever reaches that port has the browser in hand: its tabs, and what its
+  profile is signed in to. Leave it on `localhost`, where Chrome puts it,
+  forward it over SSH and no other way, use a profile with nothing in it,
+  and close the browser when you are done.
+- `zss` does nothing to keep a site from noticing that the tab is being read.
+  A site that turns such a browser away stays unread, and the report stays
+  as it was.
+- Where a site sent the browser on to a private address, the page is not
+  taken, as with a redirect that `zss` follows itself (see
+  [Private addresses](#private-addresses)).
 
 ## Confidence
 

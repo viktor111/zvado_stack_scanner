@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
 use crate::apis;
+use crate::browser::Browser;
 use crate::cert::CertInfo;
 use crate::clearance::Clearance;
 use crate::dns::Lookups;
@@ -30,15 +31,15 @@ const MAX_REDIRECTS: usize = 10;
 
 /// Most of a page's body that is read, in bytes. What identifies a site sits
 /// near the top of its page, and a server is free to send without end.
-const MAX_BODY: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BODY: usize = 2 * 1024 * 1024;
 
 /// Most scripts fetched for one page.
-const MAX_SCRIPTS: usize = 16;
+pub(crate) const MAX_SCRIPTS: usize = 16;
 
 /// Most that is read of one script, and of all of a page's scripts together,
 /// in bytes.
-const MAX_SCRIPT_BODY: usize = 4 * 1024 * 1024;
-const MAX_SCRIPTS_TOTAL: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_SCRIPT_BODY: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_SCRIPTS_TOTAL: usize = 16 * 1024 * 1024;
 
 /// Scripts of one page fetched at the same time.
 const SCRIPT_CONCURRENCY: usize = 6;
@@ -234,6 +235,97 @@ impl Fetcher {
         Ok(snapshot)
     }
 
+    /// Reads the target's page from `browser`, which opens it in a tab and
+    /// waits there for whoever sits at it to get past a challenge, if one
+    /// shows. The page and its scripts are what the browser got. What zss
+    /// can ask for itself, it asks for: whose certificate the site shows,
+    /// what the DNS says of it, and whatever else was asked for, which a
+    /// site that lets only browsers in may answer with its challenge.
+    pub async fn fetch_seen(
+        &self,
+        target: &Target,
+        browser: &Browser,
+    ) -> Result<Snapshot, Failure> {
+        let guarded = self.guards(target);
+        let visit = |deadline| Visit {
+            client: match &self.public_only {
+                Some(client) if guarded => client.clone(),
+                _ => self.open.clone(),
+            },
+            guarded,
+            proxies: self.proxies.clone(),
+            deadline,
+            timeout: self.timeout,
+            lookups: self.lookups.clone(),
+            clearance: None,
+        };
+
+        // The site is asked first as it always is. That says whether the
+        // target may be visited at all, and brings the certificate.
+        let first = visit(Instant::now() + self.timeout);
+        if first.at_private_proxy(&target.url).await {
+            return Err(private_target());
+        }
+        let own = load(&first, target.url.clone(), MAX_BODY, Redirects::Anywhere).await?;
+
+        let seen = browser
+            .open(&target.url, self.timeout)
+            .await
+            .map_err(|message| Failure {
+                message,
+                retryable: false,
+                private: false,
+            })?;
+        // A browser goes wherever a site sends it. What a site held to
+        // public addresses sent it to on a private one is not taken.
+        if guarded && let Some(private) = led_to_private(&seen.hops) {
+            return Err(private_redirect(&private));
+        }
+
+        let same_host = |a: &Hop, b: &Hop| {
+            let host = |hop: &Hop| {
+                Url::parse(&hop.url)
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            };
+            host(a).is_some() && host(a) == host(b)
+        };
+        let certificate = seen
+            .hops
+            .last()
+            .filter(|page| same_host(page, own.page()))
+            .and(own.certificate);
+        let snapshot = Snapshot {
+            hops: seen.hops,
+            body: seen.body,
+            incomplete: seen.incomplete,
+            certificate,
+            scripts: match self.scripts {
+                true => seen.scripts,
+                false => Vec::new(),
+            },
+            script_count: self.scripts.then_some(ScriptCount {
+                listed: seen.listed,
+                refused: 0,
+            }),
+            apis: None,
+            probes: None,
+            dns: None,
+            unverified: false,
+            cleared: false,
+            seen: true,
+        };
+
+        // The person at the browser took their time, so the rest has its own.
+        let rest = visit(Instant::now() + self.timeout);
+        let asked = Asked::of(&snapshot);
+        let (dns, mut snapshot) =
+            tokio::join!(asked.answer(&rest, true), self.follow_on(&rest, snapshot));
+        snapshot.dns = dns;
+        snapshot.unverified = self.insecure && snapshot.certificate.is_some();
+        Ok(snapshot)
+    }
+
     /// Reads what `snapshot`, which holds a page, leads to.
     async fn read_on(&self, visit: &Visit, target: &Target, mut snapshot: Snapshot) -> Snapshot {
         if self.scripts {
@@ -243,6 +335,12 @@ impl Fetcher {
             snapshot.scripts = scripts;
             snapshot.script_count = Some(count);
         }
+        self.follow_on(visit, snapshot).await
+    }
+
+    /// Asks for what a page and its scripts, which `snapshot` holds, lead
+    /// to beyond themselves.
+    async fn follow_on(&self, visit: &Visit, mut snapshot: Snapshot) -> Snapshot {
         // Both go by what the page and its scripts say, and neither waits
         // for the other.
         let (apis, probes) = tokio::join!(
@@ -433,6 +531,7 @@ async fn load(
         dns: None,
         unverified: false,
         cleared: false,
+        seen: false,
     })
 }
 
@@ -615,6 +714,14 @@ fn hop(response: &Response, proxied: bool) -> Hop {
     }
 }
 
+/// The first of `hops` that says of itself that it is on this machine or its
+/// network, when one does.
+fn led_to_private(hops: &[Hop]) -> Option<Url> {
+    hops.iter()
+        .filter_map(|hop| Url::parse(&hop.url).ok())
+        .find(guard::names_private_place)
+}
+
 /// Where `response` sends the visitor on to, if it is a redirect that can be
 /// followed. One that cannot is treated as the page it stands in for.
 fn redirect(response: &Response) -> Option<Url> {
@@ -657,7 +764,7 @@ fn written(address: &[u8]) -> Cow<'_, str> {
 /// takes six bytes. A site that sends megabytes of them would have its
 /// snapshot come to six times what was read, which is more than is read
 /// back, and nothing that is looked for is written with them.
-fn text(bytes: &[u8]) -> String {
+pub(crate) fn text(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let not_text = |c: char| c < ' ' && !matches!(c, '\t' | '\n' | '\r' | '\x0c');
     match text.contains(not_text) {
@@ -1422,6 +1529,153 @@ mod tests {
         let clearance = Clearance::new(&other, "good", "Browser/1.0").unwrap();
         let visit = fetcher.fetch_cleared(&site, &clearance).await.unwrap();
         assert_eq!(visit.page().status, 403);
+    }
+
+    #[tokio::test]
+    async fn a_page_is_taken_from_a_browser_and_the_rest_is_asked_for() {
+        use crate::browser::tests::{
+            NOW, Play, answered, asked_for, browser_playing, finished, held, loaded,
+        };
+        use serde_json::json;
+
+        // A site that answers zss with a challenge, whatever it asks for.
+        let (port, _) = challenged_site().await;
+        let site = target(port, "/");
+        let page = site.url.as_str();
+        let script = format!("{page}app.js");
+        // And a browser that someone got past the challenge with.
+        let (browser, asked) = browser_playing(Play {
+            then: vec![
+                (NOW, asked_for("PAGE", "Document", "MAIN", page)),
+                (
+                    NOW,
+                    answered(
+                        "PAGE",
+                        "Document",
+                        "MAIN",
+                        page,
+                        200,
+                        json!({ "Server": "nginx", "Set-Cookie": "PHPSESSID=abc; path=/" }),
+                    ),
+                ),
+                (NOW, finished("PAGE")),
+                (
+                    NOW,
+                    answered("APP", "Script", "MAIN", &script, 200, json!({})),
+                ),
+                (NOW, finished("APP")),
+                (NOW, loaded()),
+            ],
+            held: held(&[("PAGE", "<p>the site</p>"), ("APP", "var app = 1;")]),
+            ..Play::default()
+        })
+        .await;
+        let fetcher = fetcher_with(Options {
+            deep: true,
+            ..options(Duration::from_secs(5))
+        });
+
+        let visit = fetcher.fetch_seen(&site, &browser).await.unwrap();
+
+        // The page and its script are the browser's.
+        assert!(visit.seen && !visit.cleared);
+        assert_eq!(visit.hops.len(), 1);
+        assert_eq!(visit.page().status, 200);
+        assert_eq!(visit.page().url, page);
+        assert!(
+            visit
+                .page()
+                .headers
+                .contains(&("set-cookie".into(), "PHPSESSID=abc; path=/".into()))
+        );
+        assert_eq!(visit.body, "<p>the site</p>");
+        let scripts: Vec<(&str, &str)> = visit
+            .scripts
+            .iter()
+            .map(|s| (s.url.as_str(), s.body.as_str()))
+            .collect();
+        assert_eq!(scripts, [(script.as_str(), "var app = 1;")]);
+        assert_eq!(
+            visit.script_count,
+            Some(ScriptCount {
+                listed: 1,
+                refused: 0
+            })
+        );
+        // The browser was sent to the target, and nowhere else.
+        let navigated: Vec<String> = asked
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|(method, _)| method == "Page.navigate")
+            .map(|(_, params)| params["url"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(navigated, [page]);
+
+        // What else was asked for, zss asked itself, and got the challenge.
+        let probes = visit
+            .probes
+            .as_ref()
+            .expect("the missing pages were asked for");
+        assert!(!probes.is_empty());
+        for probe in probes {
+            let Outcome::Answered(answer) = &probe.outcome else {
+                panic!("a missing page got no answer");
+            };
+            assert!(answer.page().challenged());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_gets_no_page_fails_the_visit() {
+        let (port, _) = challenged_site().await;
+        let site = target(port, "/");
+        // Nothing listens where the browser is said to be.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let browser = Browser::at(&address).unwrap();
+
+        let failure = fetcher(Duration::from_secs(5), false)
+            .fetch_seen(&site, &browser)
+            .await
+            .unwrap_err();
+
+        assert!(
+            failure
+                .message
+                .starts_with(&format!("no browser answers at {address}")),
+            "{}",
+            failure.message
+        );
+        assert!(!failure.retryable);
+    }
+
+    #[test]
+    fn what_a_browser_was_led_to_on_a_private_address_is_told_apart() {
+        let hops = |urls: &[&str]| -> Vec<Hop> {
+            urls.iter()
+                .map(|url| Hop {
+                    url: url.to_string(),
+                    status: 200,
+                    headers: Vec::new(),
+                    address: None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            led_to_private(&hops(&["https://site.test/", "https://www.site.test/"])),
+            None
+        );
+        assert_eq!(
+            led_to_private(&hops(&["https://site.test/", "http://192.168.1.1/admin"]))
+                .map(String::from)
+                .as_deref(),
+            Some("http://192.168.1.1/admin")
+        );
+        assert!(led_to_private(&hops(&["http://localhost:8080/"])).is_some());
+        assert!(led_to_private(&hops(&["not an address"])).is_none());
     }
 
     #[tokio::test]

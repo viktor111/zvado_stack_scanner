@@ -66,6 +66,10 @@ pub struct Snapshot {
     /// getting past a challenge. The clearance itself is not kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cleared: bool,
+    /// Whether the page and its scripts were read from a browser, and not
+    /// asked for by zss.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seen: bool,
 }
 
 /// What the DNS says of a host and of the address a page came from.
@@ -141,6 +145,21 @@ pub struct Probe {
     /// `None` when it does not, and the path was tried as the usual place.
     pub named_in: Option<String>,
     pub outcome: Outcome,
+}
+
+impl Hop {
+    /// Whether this is a challenge that Cloudflare set in front of the
+    /// site, and not an answer of the site's: a page whose script a browser
+    /// runs to be let through, which nothing that only reads the page gets
+    /// past.
+    ///
+    /// Cloudflare marks every such answer with this header, whichever kind
+    /// of challenge it is, for clients to tell it by.
+    pub fn challenged(&self) -> bool {
+        self.headers.iter().any(|(name, value)| {
+            name == "cf-mitigated" && value.trim().eq_ignore_ascii_case("challenge")
+        })
+    }
 }
 
 impl Snapshot {

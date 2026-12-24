@@ -42,6 +42,7 @@ pub fn snapshot(headers: &[(&str, &str)], body: &str) -> Snapshot {
         dns: None,
         unverified: false,
         cleared: false,
+        seen: false,
     }
 }
 

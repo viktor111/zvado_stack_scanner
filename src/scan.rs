@@ -7,12 +7,13 @@ use std::time::Duration;
 use reqwest::{StatusCode, Url};
 use serde::Serialize;
 
+use crate::browser::Browser;
 use crate::cert::CertInfo;
 use crate::clearance::Clearance;
 use crate::detect::{self, Detection};
 use crate::fetch::Fetcher;
 use crate::rules::Rules;
-use crate::snapshot::{Apis, Dns, Followed, Hop, Outcome, Probe, Snapshot};
+use crate::snapshot::{Apis, Dns, Followed, Outcome, Probe, Snapshot};
 use crate::store::Store;
 use crate::target::Target;
 use crate::text;
@@ -207,18 +208,6 @@ fn likely(all: Vec<Detection>, min_confidence: u8) -> (Vec<Detection>, usize) {
     (likely, hidden)
 }
 
-/// Whether `answer` is a challenge that Cloudflare set in front of the site,
-/// and not an answer of the site's: a page whose script a browser runs to be
-/// let through, which nothing that only reads the page gets past.
-///
-/// Cloudflare marks every such answer with this header, whichever kind of
-/// challenge it is, for clients to tell it by.
-fn challenged(answer: &Hop) -> bool {
-    answer.headers.iter().any(|(name, value)| {
-        name == "cf-mitigated" && value.trim().eq_ignore_ascii_case("challenge")
-    })
-}
-
 /// What the reader should know about the hosts that were not followed.
 fn api_notes(apis: &Apis) -> Vec<String> {
     let mut notes = Vec::new();
@@ -366,13 +355,13 @@ impl Report {
     pub fn of(target: &Target, snapshot: Snapshot, rules: &Rules, min_confidence: u8) -> Self {
         let page = snapshot.page();
         let mut notes = Vec::new();
-        let challenge = page.status >= 400 && challenged(page);
+        let challenge = page.status >= 400 && page.challenged();
         if page.status >= 400 {
             notes.push(match (challenge, snapshot.cleared) {
                 (true, false) => format!(
                     "Cloudflare answered {} with a challenge that only a browser gets past, \
                      so the site behind it was not reached and what it runs on does not show \
-                     (--clearance passes on what a browser got by getting past it)",
+                     (--clearance and --browser let a browser of yours get past it)",
                     status_line(page.status)
                 ),
                 (true, true) => format!(
@@ -388,6 +377,13 @@ impl Report {
                     status_line(page.status)
                 ),
             });
+        }
+        if snapshot.seen {
+            notes.push(
+                "the page and its scripts were read from a browser (--browser), and what \
+                 else is here zss asked for itself"
+                    .to_string(),
+            );
         }
         if snapshot.cleared && !challenge {
             notes.push(
@@ -489,6 +485,17 @@ pub fn status_line(status: u16) -> String {
     }
 }
 
+/// How a target's page is got.
+#[derive(Clone, Copy)]
+enum By<'a> {
+    /// By asking for it.
+    Itself,
+    /// By asking for it with what a browser got by getting past a challenge.
+    Clearance(&'a Clearance),
+    /// By having a browser open it.
+    Browser(&'a Browser),
+}
+
 pub struct Options {
     /// Extra attempts for a target that could not be reached.
     pub retries: u32,
@@ -532,21 +539,27 @@ impl Scanner {
     }
 
     pub async fn scan(&self, target: &Target) -> Report {
-        self.scan_with(target, None).await
+        self.scan_with(target, By::Itself).await
     }
 
     /// Scans `target` as the browser that got `clearance`, where the
     /// clearance holds.
     pub async fn scan_cleared(&self, target: &Target, clearance: &Clearance) -> Report {
-        self.scan_with(target, Some(clearance)).await
+        self.scan_with(target, By::Clearance(clearance)).await
     }
 
-    async fn scan_with(&self, target: &Target, clearance: Option<&Clearance>) -> Report {
+    /// Scans `target` by what `browser` gets of its page.
+    pub async fn scan_seen(&self, target: &Target, browser: &Browser) -> Report {
+        self.scan_with(target, By::Browser(browser)).await
+    }
+
+    async fn scan_with(&self, target: &Target, by: By<'_>) -> Report {
         let mut retries_left = self.options.retries;
         loop {
-            let visit = match clearance {
-                Some(clearance) => self.fetcher.fetch_cleared(target, clearance).await,
-                None => self.fetcher.fetch(target).await,
+            let visit = match by {
+                By::Itself => self.fetcher.fetch(target).await,
+                By::Clearance(clearance) => self.fetcher.fetch_cleared(target, clearance).await,
+                By::Browser(browser) => self.fetcher.fetch_seen(target, browser).await,
             };
             match visit {
                 Ok(snapshot) => {
@@ -781,7 +794,7 @@ mod tests {
             [
                 "Cloudflare answered 403 Forbidden with a challenge that only a browser gets \
                  past, so the site behind it was not reached and what it runs on does not show \
-                 (--clearance passes on what a browser got by getting past it)"
+                 (--clearance and --browser let a browser of yours get past it)"
             ]
         );
         // Whatever status it comes with, and however the header is written.

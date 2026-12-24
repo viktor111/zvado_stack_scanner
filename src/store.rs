@@ -730,6 +730,22 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_keeps_that_its_page_was_read_from_a_browser() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let mut visit = full();
+        let path = store.save(&target("site.test"), &visit).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"seen\""));
+        assert!(!load(&path).unwrap().1.seen);
+
+        visit.seen = true;
+        let path = store.save(&target("site.test"), &visit).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"seen\": true"), "{written}");
+        assert_eq!(load(&path).unwrap().1, visit);
+    }
+
+    #[test]
     fn a_snapshot_that_an_editor_marked_as_utf_8_is_read() {
         let scratch = Scratch::new();
         let store = Store::open(&scratch.0).unwrap();
