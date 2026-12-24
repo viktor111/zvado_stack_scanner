@@ -485,6 +485,88 @@ example.com: Cloudflare answered with a challenge that only a browser gets past.
   taken, as with a redirect that `zss` follows itself (see
   [Private addresses](#private-addresses)).
 
+#### Step by step: `zss` on a server, Chrome on Windows
+
+Both ways need a browser, and a server has none. These steps use the Chrome
+of a Windows computer for a `zss` that runs on a server reached over SSH,
+written here as `you@your-server`. Where SSH does not answer on port 22
+there, add `-p` and the port to each `ssh` line. Each way starts a second
+Chrome with a profile of its own, so the Chrome you use every day, and what
+it is signed in to, is left alone.
+
+With `--clearance`:
+
+1. In PowerShell, open the connection and leave it open. With `-D`, a
+   browser can reach sites through the server, so that the clearance is got
+   from the server's address:
+
+   ```
+   ssh -D 1080 you@your-server
+   ```
+
+2. Press Win+R and run this. A Chrome with nothing in it opens, which
+   reaches every site through the server:
+
+   ```
+   chrome --proxy-server="socks5://127.0.0.1:1080" --user-data-dir="%TEMP%\zss-proxy"
+   ```
+
+3. In the PowerShell window, which is now a shell on the server:
+
+   ```
+   zss example.com --clearance
+   ```
+
+4. When `zss` pauses, open the address it names in that Chrome, and get past
+   the challenge.
+5. Press F12. Under Application, then Cookies, then the site, copy the value
+   of `cf_clearance`. Under Console, type `navigator.userAgent` and copy
+   what stands between the quotes.
+6. Give both to `zss` where it asks.
+
+With `--browser`:
+
+1. Press Win+R and run:
+
+   ```
+   chrome --remote-debugging-port=9222 --user-data-dir="%TEMP%\zss-browser"
+   ```
+
+2. In the Chrome that opens, go to `http://127.0.0.1:9222/json/version`. A
+   few lines of JSON say that the port is open.
+3. In PowerShell, open the connection and leave it open. With `-R`, port
+   9222 on the server leads to that Chrome:
+
+   ```
+   ssh -R 9222:127.0.0.1:9222 you@your-server
+   ```
+
+4. In that window, which is now a shell on the server:
+
+   ```
+   curl -s 127.0.0.1:9222/json/version    # the same JSON, now from the server
+   zss example.com --browser 127.0.0.1:9222
+   ```
+
+   A tab opens in that Chrome by itself. Get past the challenge there if one
+   shows, and `zss` reads the page and closes the tab.
+
+- Where Win+R finds no `chrome`, give the whole path in its place, which is
+  mostly `"C:\Program Files\Google\Chrome\Application\chrome.exe"`.
+- Where step 2 of `--browser` shows no JSON, close every window of that
+  second Chrome and start it again: a Chrome that already runs with a
+  profile opens a new window in it and leaves the options aside.
+- `127.0.0.1` is written out on the Windows side because `localhost` can
+  stand for the IPv6 address there, where Chrome may not listen.
+- The port on the server is open on the server alone (`127.0.0.1`), so
+  nobody reaches the browser through it from outside. Whoever has a shell on
+  the server does, for as long as the connection is open.
+- When you are done, close the second Chrome and the connection. The folders
+  `zss-proxy` and `zss-browser` in `%TEMP%` can be deleted.
+- On macOS and Linux the steps are the same. Chrome is started from a
+  terminal there, as `/Applications/Google\ Chrome.app/Contents/MacOS/Google\ Chrome`
+  or `google-chrome`, with a directory such as `/tmp/zss-browser`.
+
 ## Confidence
 
 Every rule carries a weight: how sure that observation alone makes the
