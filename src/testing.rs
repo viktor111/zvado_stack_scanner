@@ -41,6 +41,7 @@ pub fn snapshot(headers: &[(&str, &str)], body: &str) -> Snapshot {
         probes: None,
         dns: None,
         unverified: false,
+        cleared: false,
     }
 }
 
@@ -123,6 +124,7 @@ pub fn report_with(target: &str, technologies: Vec<Detection>) -> Report {
         certificate: None,
         dns: None,
         error: None,
+        challenged: false,
     }
 }
 

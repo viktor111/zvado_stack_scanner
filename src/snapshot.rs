@@ -62,6 +62,10 @@ pub struct Snapshot {
     /// the snapshot of its page.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unverified: bool,
+    /// Whether the visit passed on the clearance that a browser got by
+    /// getting past a challenge. The clearance itself is not kept.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cleared: bool,
 }
 
 /// What the DNS says of a host and of the address a page came from.

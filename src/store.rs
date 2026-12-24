@@ -714,6 +714,22 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_keeps_that_a_clearance_was_passed_on() {
+        let scratch = Scratch::new();
+        let store = Store::open(&scratch.0).unwrap();
+        let mut visit = full();
+        let path = store.save(&target("site.test"), &visit).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("cleared"));
+        assert!(!load(&path).unwrap().1.cleared);
+
+        visit.cleared = true;
+        let path = store.save(&target("site.test"), &visit).unwrap();
+        let written = fs::read_to_string(&path).unwrap();
+        assert!(written.contains("\"cleared\": true"), "{written}");
+        assert_eq!(load(&path).unwrap().1, visit);
+    }
+
+    #[test]
     fn a_snapshot_that_an_editor_marked_as_utf_8_is_read() {
         let scratch = Scratch::new();
         let store = Store::open(&scratch.0).unwrap();

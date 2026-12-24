@@ -8,6 +8,7 @@ use reqwest::{StatusCode, Url};
 use serde::Serialize;
 
 use crate::cert::CertInfo;
+use crate::clearance::Clearance;
 use crate::detect::{self, Detection};
 use crate::fetch::Fetcher;
 use crate::rules::Rules;
@@ -62,6 +63,11 @@ pub struct Report {
     pub dns: Option<Dns>,
     /// Why the target was not scanned, when it was not.
     pub error: Option<String>,
+    /// Whether what answered for the page was a challenge that only a
+    /// browser gets past. The note says so to the reader. This is for
+    /// asking whoever sits at the terminal to get past it.
+    #[serde(skip)]
+    pub challenged: bool,
 }
 
 /// A request for a page that is not there, and how it was answered.
@@ -335,6 +341,7 @@ impl Report {
             certificate: None,
             dns: None,
             error: Some(error),
+            challenged: false,
         }
     }
 
@@ -359,19 +366,35 @@ impl Report {
     pub fn of(target: &Target, snapshot: Snapshot, rules: &Rules, min_confidence: u8) -> Self {
         let page = snapshot.page();
         let mut notes = Vec::new();
+        let challenge = page.status >= 400 && challenged(page);
         if page.status >= 400 {
-            notes.push(match challenged(page) {
-                true => format!(
+            notes.push(match (challenge, snapshot.cleared) {
+                (true, false) => format!(
                     "Cloudflare answered {} with a challenge that only a browser gets past, \
-                     so the site behind it was not reached and what it runs on does not show",
+                     so the site behind it was not reached and what it runs on does not show \
+                     (--clearance passes on what a browser got by getting past it)",
                     status_line(page.status)
                 ),
-                false => format!(
+                (true, true) => format!(
+                    "Cloudflare answered {} with a challenge again, though the clearance of a \
+                     browser was passed on, so the site behind it was not reached: a clearance \
+                     holds only from the address and with the User-Agent of the browser that \
+                     got it, and some sites tell a browser by more than those",
+                    status_line(page.status)
+                ),
+                (false, _) => format!(
                     "the server answered {}, so this describes an error page, which may come \
                      from something in front of the site rather than the site itself",
                     status_line(page.status)
                 ),
             });
+        }
+        if snapshot.cleared && !challenge {
+            notes.push(
+                "the site let the scan through on the clearance that a browser got by getting \
+                 past Cloudflare's challenge"
+                    .to_string(),
+            );
         }
         notes.extend(snapshot.incomplete.clone());
         match snapshot.script_count.map_or(0, |count| count.refused) {
@@ -425,6 +448,7 @@ impl Report {
             certificate: snapshot.certificate,
             dns: snapshot.dns,
             error: None,
+            challenged: challenge,
         }
     }
 }
@@ -508,9 +532,23 @@ impl Scanner {
     }
 
     pub async fn scan(&self, target: &Target) -> Report {
+        self.scan_with(target, None).await
+    }
+
+    /// Scans `target` as the browser that got `clearance`, where the
+    /// clearance holds.
+    pub async fn scan_cleared(&self, target: &Target, clearance: &Clearance) -> Report {
+        self.scan_with(target, Some(clearance)).await
+    }
+
+    async fn scan_with(&self, target: &Target, clearance: Option<&Clearance>) -> Report {
         let mut retries_left = self.options.retries;
         loop {
-            match self.fetcher.fetch(target).await {
+            let visit = match clearance {
+                Some(clearance) => self.fetcher.fetch_cleared(target, clearance).await,
+                None => self.fetcher.fetch(target).await,
+            };
+            match visit {
                 Ok(snapshot) => {
                     let unsaved = self
                         .store
@@ -742,7 +780,8 @@ mod tests {
             notes(403, &challenge),
             [
                 "Cloudflare answered 403 Forbidden with a challenge that only a browser gets \
-                 past, so the site behind it was not reached and what it runs on does not show"
+                 past, so the site behind it was not reached and what it runs on does not show \
+                 (--clearance passes on what a browser got by getting past it)"
             ]
         );
         // Whatever status it comes with, and however the header is written.
@@ -764,6 +803,60 @@ mod tests {
         }
         // A page that arrived is not noted, whatever it claims.
         assert!(notes(200, &challenge).is_empty());
+    }
+
+    #[test]
+    fn a_report_says_what_became_of_a_clearance_that_was_passed_on() {
+        let report = |status: u16, headers: &[(&str, &str)], cleared: bool| {
+            let mut visit = snapshot(headers, "");
+            visit.hops[0].status = status;
+            visit.cleared = cleared;
+            Report::of(
+                &Target::parse("site.test").unwrap(),
+                visit,
+                &Rules::built_in(),
+                50,
+            )
+        };
+        let challenge = [("cf-mitigated", "challenge")];
+
+        // A challenge is what the terminal is asked about.
+        assert!(report(403, &challenge, false).challenged);
+        assert!(!report(403, &[], false).challenged);
+        assert!(!report(200, &challenge, false).challenged);
+        assert!(!report(200, &[], false).challenged);
+
+        let through = report(200, &[("server", "nginx")], true);
+        assert!(!through.challenged);
+        assert_eq!(
+            through.notes,
+            [
+                "the site let the scan through on the clearance that a browser got by getting \
+                 past Cloudflare's challenge"
+            ]
+        );
+
+        let kept_out = report(403, &challenge, true);
+        assert!(kept_out.challenged);
+        assert_eq!(
+            kept_out.notes,
+            [
+                "Cloudflare answered 403 Forbidden with a challenge again, though the \
+                 clearance of a browser was passed on, so the site behind it was not reached: \
+                 a clearance holds only from the address and with the User-Agent of the \
+                 browser that got it, and some sites tell a browser by more than those"
+            ]
+        );
+
+        // Let through to a page of the site's that is an error all the same.
+        let missing = report(404, &[], true);
+        assert_eq!(missing.notes.len(), 2, "{:?}", missing.notes);
+        assert!(missing.notes[0].starts_with("the server answered 404 Not Found"));
+        assert!(missing.notes[1].starts_with("the site let the scan through"));
+
+        // Whether it was challenged is not part of what is printed.
+        let json = serde_json::to_string(&kept_out).unwrap();
+        assert!(!json.contains("challenged"), "{json}");
     }
 
     #[test]

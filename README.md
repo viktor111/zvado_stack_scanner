@@ -61,6 +61,7 @@ zss example.com --no-scripts               # one request: the page and nothing e
 zss example.com --follow-apis              # also look at the API hosts its code calls
 zss example.com --deep                     # also see how it answers for a page that is not there
 zss example.com --no-dns                   # leave the DNS out of it
+zss example.com --clearance                # get past a Cloudflare challenge yourself, and go on
 zss localhost:3000                         # a site on your own machine
 zss wiki.corp.example --allow-private      # a site on your own network
 zss staging.example.com --insecure         # certificate cannot be verified
@@ -89,6 +90,7 @@ a comment.
 | `--follow-limit <N>` | 3 | Most API hosts followed from one site; needs `--follow-apis` |
 | `--deep` | | Also ask the site for pages that are not there, and read how it refuses (see [Missing pages](#missing-pages)) |
 | `--no-dns` | | Do not ask the DNS about the hosts that are visited (see [Names and addresses](#names-and-addresses)) |
+| `--clearance` | | When Cloudflare answers with a challenge for browsers, pause and ask for what a browser got by getting past it (see [Challenges](#challenges)) |
 | `--allow-private` | | Let a public site lead the scan to private addresses (see [Private addresses](#private-addresses)) |
 | `-A, --user-agent <STRING>` | `zss/<version>` | What to send as the User-Agent header |
 | `--rules <PATH>` | | Read more rules from a TOML file (see [Rules](#rules)); may be given more than once |
@@ -381,6 +383,59 @@ like), the proxy resolves the names of what goes through it, where `zss`
 cannot check them: of those requests, only the ones for an address written
 out as numbers are refused. What your settings send past the proxy is checked
 as usual.
+
+### Challenges
+
+A site behind Cloudflare's check for browsers answers every request with a
+403 and a page whose script a browser runs to be let through. `zss` runs no
+script, so that page is all it gets, and the report says so:
+
+```
+│ Note      Cloudflare answered 403 Forbidden with a challenge that only a     │
+│           browser gets past, so the site behind it was not reached and what  │
+│           it runs on does not show (--clearance passes on what a browser     │
+│           got by getting past it)                                            │
+```
+
+With `--clearance`, `zss` pauses at such a site and asks you for what your
+browser got when you got past the challenge yourself, and then scans the site
+with that:
+
+```
+$ zss example.com --clearance
+example.com: Cloudflare answered with a challenge that only a browser gets past.
+  Open https://example.com/ in a browser that reaches the site from this machine's address,
+  and when the page shows, give what the browser holds. An empty line leaves the site as it is.
+  Cookie cf_clearance: bYp3…
+  User-Agent of that browser: Mozilla/5.0 (X11; Linux x86_64) …
+  asking again with it
+  the site let the scan through
+```
+
+- What is asked for is the cookie `cf_clearance`, which the browser's
+  developer tools list among the site's cookies, and the browser's
+  User-Agent, which `navigator.userAgent` gives in its console. The cookie
+  can be given as its value, as `cf_clearance=…`, or as the whole `Cookie`
+  header of a request, of which only the clearance is taken.
+- A clearance holds only from the address it was got from. When `zss` runs
+  on another machine than the browser, a server for one, the browser has to
+  reach the site from there: `ssh -D 1080 that-machine`, and `localhost:1080`
+  as the browser's SOCKS proxy, does that.
+- It holds only with the User-Agent of the browser that got it, so `zss`
+  sends that in place of its own, with the cookie. Both go to the host that
+  set the challenge and to no other: not to the hosts that scripts are
+  loaded from, and not to the API hosts that are followed.
+- Neither is kept. A snapshot holds what the site sent, and that a clearance
+  was passed on, which the report notes.
+- `zss` takes on nothing else of a browser. A site that tells a browser by
+  more than its cookie and its User-Agent, such as by how its connection is
+  made, answers with a challenge again, and the report says that the
+  clearance was not taken. You are then asked again, up to three times, in
+  case it was the wrong one.
+- You are asked when the scans are over, about one site at a time. That needs
+  a terminal, so `--clearance` is a usage error without one, and it is
+  refused with `--replay`, which makes no requests.
+- A clearance lasts as long as the site lets it, often half an hour.
 
 ## Confidence
 

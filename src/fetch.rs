@@ -7,16 +7,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use reqwest::header::{ACCEPT, HeaderMap, HeaderValue, LOCATION};
+use reqwest::header::{ACCEPT, COOKIE, HeaderMap, HeaderValue, LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::tls::TlsInfo;
-use reqwest::{Client, ClientBuilder, Response, Url};
+use reqwest::{Client, ClientBuilder, RequestBuilder, Response, Url};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
 use crate::apis;
 use crate::cert::CertInfo;
+use crate::clearance::Clearance;
 use crate::dns::Lookups;
 use crate::guard::{self, Proxies, PublicOnly};
 use crate::page::Page;
@@ -114,6 +115,9 @@ struct Visit {
     /// What the deadline was set from, for saying so when it passes.
     timeout: Duration,
     lookups: Option<Arc<Lookups>>,
+    /// What a browser got by getting past a challenge, when that was
+    /// passed on.
+    clearance: Option<Arc<Clearance>>,
 }
 
 impl Fetcher {
@@ -158,7 +162,21 @@ impl Fetcher {
     /// DNS is asked about the host meanwhile.
     pub async fn fetch(&self, target: &Target) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + self.timeout;
-        self.visit(target, self.guards(target), deadline).await
+        self.visit(target, self.guards(target), deadline, None)
+            .await
+    }
+
+    /// The same, as the browser that got `clearance`: with its cookie and
+    /// its User-Agent, wherever the clearance holds.
+    pub async fn fetch_cleared(
+        &self,
+        target: &Target,
+        clearance: &Clearance,
+    ) -> Result<Snapshot, Failure> {
+        let deadline = Instant::now() + self.timeout;
+        let clearance = Some(Arc::new(clearance.clone()));
+        self.visit(target, self.guards(target), deadline, clearance)
+            .await
     }
 
     /// Whether the visit to `target` is held to public addresses.
@@ -176,7 +194,9 @@ impl Fetcher {
         target: &Target,
         guarded: bool,
         deadline: Instant,
+        clearance: Option<Arc<Clearance>>,
     ) -> Result<Snapshot, Failure> {
+        let cleared = clearance.is_some();
         let visit = Visit {
             client: match &self.public_only {
                 Some(client) if guarded => client.clone(),
@@ -187,6 +207,7 @@ impl Fetcher {
             deadline,
             timeout: self.timeout,
             lookups: self.lookups.clone(),
+            clearance,
         };
 
         // A target that is a private address written out is not held to
@@ -203,6 +224,7 @@ impl Fetcher {
             self.read_on(&visit, target, page)
         );
         snapshot.dns = dns;
+        snapshot.cleared = cleared;
         // Said where it made a difference: of an answer that came over TLS.
         snapshot.unverified = self.insecure
             && snapshot
@@ -247,6 +269,20 @@ impl Fetcher {
 }
 
 impl Visit {
+    /// A request for `url`. Where the clearance of a browser holds, it goes
+    /// as that browser: with the cookie that says the challenge was passed
+    /// and the User-Agent it was passed with. Everywhere else it goes as
+    /// zss, and without the cookie.
+    fn get(&self, url: &Url) -> RequestBuilder {
+        let request = self.client.get(url.clone());
+        match &self.clearance {
+            Some(clearance) if clearance.applies(url) => request
+                .header(COOKIE, clearance.cookie().clone())
+                .header(USER_AGENT, clearance.user_agent().clone()),
+            _ => request,
+        }
+    }
+
     /// Whether `url`, which the site leads to, is one that may not be
     /// asked for: a private address written out, where the visit is held
     /// to public ones. A name is judged when it is connected to, but for
@@ -326,7 +362,7 @@ async fn load(
     let asked = apis::place(&url);
     let mut hops = Vec::new();
     let response = loop {
-        let request = visit.client.get(url.clone()).send();
+        let request = visit.get(&url).send();
         let response = match timeout_at(visit.deadline, request).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) if guard::refused(&error) => {
@@ -396,6 +432,7 @@ async fn load(
         probes: None,
         dns: None,
         unverified: false,
+        cleared: false,
     })
 }
 
@@ -742,7 +779,7 @@ async fn fetch_script(
         if visit.forbids(&url).await {
             return Err(Skipped::Private);
         }
-        let request = visit.client.get(url.clone()).header(ACCEPT, "*/*").send();
+        let request = visit.get(&url).header(ACCEPT, "*/*").send();
         let response = match timeout_at(visit.deadline, request).await {
             Ok(Ok(response)) => response,
             Ok(Err(error)) if guard::refused(&error) => return Err(Skipped::Private),
@@ -884,7 +921,7 @@ mod tests {
     async fn fetch_guarded(port: u16) -> Result<Snapshot, Failure> {
         let deadline = Instant::now() + Duration::from_secs(5);
         fetcher(Duration::from_secs(5), false)
-            .visit(&target(port, "/"), true, deadline)
+            .visit(&target(port, "/"), true, deadline, None)
             .await
     }
 
@@ -1252,6 +1289,139 @@ mod tests {
 
         let securely = fetch(port, "/").await.unwrap();
         assert!(!securely.unverified);
+    }
+
+    /// What a request gave for the header `name`, as the test server read it.
+    fn sent<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    /// A site behind a challenge, which lets in whoever shows the cookie
+    /// `cf_clearance=good` as `Browser/1.0`, and a server at another place
+    /// that its page loads scripts from. With them, what that other server
+    /// was asked for, and with which cookie and User-Agent.
+    #[allow(clippy::type_complexity)]
+    async fn challenged_site() -> (
+        u16,
+        Arc<Mutex<Vec<(String, Option<String>, Option<String>)>>>,
+    ) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let elsewhere = serve(move |request| {
+            let given = |name| sent(request, name).map(str::to_string);
+            record.lock().unwrap().push((
+                path(request).to_string(),
+                given("cookie"),
+                given("user-agent"),
+            ));
+            response("200 OK", &[], "var lib = 1;")
+        })
+        .await;
+        let port = serve(move |request| {
+            let cleared = sent(request, "cookie") == Some("cf_clearance=good")
+                && sent(request, "user-agent") == Some("Browser/1.0");
+            if !cleared {
+                return response(
+                    "403 Forbidden",
+                    &[("Server", "cloudflare"), ("cf-mitigated", "challenge")],
+                    "<title>Just a moment...</title>",
+                );
+            }
+            match path(request) {
+                "/" => page_loading(&[
+                    "/app.js".to_string(),
+                    format!("http://127.0.0.1:{elsewhere}/lib.js"),
+                    "/moved.js".to_string(),
+                ]),
+                "/app.js" => response("200 OK", &[], "var app = 1;"),
+                "/moved.js" => response(
+                    "302 Found",
+                    &[(
+                        "Location",
+                        &format!("http://127.0.0.1:{elsewhere}/moved.js"),
+                    )],
+                    "",
+                ),
+                _ => response("404 Not Found", &[("Server", "widget/1.0")], "no such page"),
+            }
+        })
+        .await;
+        (port, seen)
+    }
+
+    #[tokio::test]
+    async fn a_clearance_goes_to_the_place_that_set_the_challenge_and_to_no_other() {
+        let (port, elsewhere) = challenged_site().await;
+        let site = target(port, "/");
+        let fetcher = fetcher_with(Options {
+            deep: true,
+            ..options(Duration::from_secs(5))
+        });
+
+        // Without it, the challenge is all there is, for the page and for
+        // the pages that are not there.
+        let kept_out = fetcher.fetch(&site).await.unwrap();
+        assert_eq!(kept_out.page().status, 403);
+        assert!(!kept_out.cleared && kept_out.scripts.is_empty());
+        assert!(elsewhere.lock().unwrap().is_empty());
+
+        let clearance = Clearance::new(&site.url, "cf_clearance=good", "Browser/1.0").unwrap();
+        let visit = fetcher.fetch_cleared(&site, &clearance).await.unwrap();
+
+        assert_eq!(visit.page().status, 200);
+        assert!(visit.cleared);
+        // The site's own scripts come with it, and so do the answers for
+        // what is not there.
+        let scripts: Vec<&str> = visit.scripts.iter().map(|s| s.body.as_str()).collect();
+        assert_eq!(scripts, ["var app = 1;", "var lib = 1;", "var lib = 1;"]);
+        let probes = visit
+            .probes
+            .as_ref()
+            .expect("the missing pages were asked for");
+        assert!(!probes.is_empty());
+        for probe in probes {
+            let Outcome::Answered(answer) = &probe.outcome else {
+                panic!("a missing page got no answer");
+            };
+            assert_eq!(answer.page().status, 404);
+        }
+
+        // The other place was asked as zss asks, and shown no cookie: for
+        // the script that is kept there, and for the one that the site
+        // sent the scan on to.
+        let mut seen = elsewhere.lock().unwrap().clone();
+        seen.sort();
+        assert_eq!(
+            seen,
+            [
+                ("/lib.js".to_string(), None, Some("zss-test".to_string())),
+                ("/moved.js".to_string(), None, Some("zss-test".to_string())),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_clearance_that_the_site_does_not_take_leaves_the_challenge() {
+        let (port, _) = challenged_site().await;
+        let site = target(port, "/");
+        let fetcher = fetcher(Duration::from_secs(5), false);
+
+        // The right cookie from another browser, and another cookie.
+        for (cookie, user_agent) in [("good", "Other/2.0"), ("stale", "Browser/1.0")] {
+            let clearance = Clearance::new(&site.url, cookie, user_agent).unwrap();
+            let visit = fetcher.fetch_cleared(&site, &clearance).await.unwrap();
+            assert_eq!(visit.page().status, 403, "{cookie} {user_agent}");
+            assert!(visit.cleared);
+        }
+
+        // One that was got somewhere else is not shown here at all.
+        let other = Url::parse("http://127.0.0.1:1/").unwrap();
+        let clearance = Clearance::new(&other, "good", "Browser/1.0").unwrap();
+        let visit = fetcher.fetch_cleared(&site, &clearance).await.unwrap();
+        assert_eq!(visit.page().status, 403);
     }
 
     #[tokio::test]
@@ -1654,6 +1824,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             timeout: Duration::from_secs(5),
             lookups: None,
+            clearance: None,
         };
         let budget = AtomicUsize::new(MAX_SCRIPTS_TOTAL);
 
@@ -1749,7 +1920,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         let failure = fetcher(Duration::from_secs(5), false)
-            .visit(&target, true, deadline)
+            .visit(&target, true, deadline, None)
             .await
             .unwrap_err();
 
@@ -1804,7 +1975,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         let failure = fetcher_behind("http://localhost:3128")
-            .visit(&target(port, "/"), true, deadline)
+            .visit(&target(port, "/"), true, deadline, None)
             .await
             .unwrap_err();
 
@@ -1820,7 +1991,7 @@ mod tests {
         // Nor is the proxy's name a target to scan unasked.
         let named = Target::parse(&format!("http://localhost:{port}/")).unwrap();
         let failure = fetcher_behind("http://localhost:3128")
-            .visit(&named, true, deadline)
+            .visit(&named, true, deadline, None)
             .await
             .unwrap_err();
         assert!(failure.private, "{}", failure.message);
@@ -1833,7 +2004,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
 
         let direct = fetcher(Duration::from_secs(5), false)
-            .visit(&target(port, "/"), false, deadline)
+            .visit(&target(port, "/"), false, deadline, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1843,7 +2014,7 @@ mod tests {
 
         // It would be the proxy's, and say where that is and not the site.
         let proxied = fetcher_behind("http://proxy.corp:3128")
-            .visit(&target(port, "/"), false, deadline)
+            .visit(&target(port, "/"), false, deadline, None)
             .await
             .unwrap();
         assert_eq!(proxied.page().address, None);
@@ -2113,7 +2284,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
         let visit = following(3)
-            .visit(&target(port, "/"), true, deadline)
+            .visit(&target(port, "/"), true, deadline, None)
             .await
             .unwrap();
 
@@ -2143,6 +2314,7 @@ mod tests {
             deadline: Instant::now() + Duration::from_secs(5),
             timeout: Duration::from_secs(5),
             lookups: None,
+            clearance: None,
         };
 
         let guarded = visit(fetcher.public_only.clone().unwrap(), true);

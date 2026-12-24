@@ -2,6 +2,7 @@
 
 mod apis;
 mod cert;
+mod clearance;
 mod detect;
 mod dns;
 mod fetch;
@@ -19,7 +20,7 @@ mod target;
 mod testing;
 mod text;
 
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
+use reqwest::Url;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -43,6 +45,10 @@ const DEFAULT_WIDTH: usize = 80;
 
 /// Longest piece of a rejected target quoted in an error message.
 const MAX_QUOTED_TARGET: usize = 80;
+
+/// How often whoever is at the terminal is asked for the clearance of one
+/// site, when the site does not take what they give.
+const MAX_CLEARANCES: usize = 3;
 
 /// Longest time that may be allowed for a target, in seconds: a day. No
 /// scan is meant to take that long, and a number without bound could not be
@@ -122,6 +128,12 @@ struct Cli {
     /// A framework shows in its error page when it shows nowhere else
     #[arg(long, conflicts_with = "replay")]
     deep: bool,
+
+    /// When Cloudflare answers with a challenge that only a browser gets
+    /// past, pause and ask at the terminal for the clearance that a browser
+    /// got by getting past it, and scan the site with that
+    #[arg(long, conflicts_with = "replay")]
+    clearance: bool,
 
     /// Leave the DNS out of it. Otherwise it is asked what the host is an
     /// alias for, whose name servers answer for its domain and what its
@@ -205,6 +217,9 @@ async fn run(cli: Cli) -> Result<bool> {
         Some(file) => Some(load_known(file, &rules)?),
         None => None,
     };
+    if cli.clearance && !(io::stdin().is_terminal() && io::stderr().is_terminal()) {
+        bail!("--clearance asks at the terminal, and there is none to ask at");
+    }
     let mut unsaved = Vec::new();
     let reports = if cli.replay.is_empty() {
         let scanner = scanner(&cli, rules.clone())?;
@@ -370,14 +385,86 @@ async fn scan(cli: &Cli, known: Option<&Known>, scanner: Arc<Scanner>) -> Result
         .iter()
         .filter_map(|entry| entry.as_ref().ok().cloned())
         .collect();
-    let mut scanned = scan_all(scanner, targets, concurrency).await?.into_iter();
-    Ok(entries
+    let mut scanned = scan_all(scanner.clone(), targets, concurrency)
+        .await?
+        .into_iter();
+    let mut reports: Vec<(Option<Target>, Report)> = entries
         .into_iter()
         .map(|entry| match entry {
-            Ok(_) => scanned.next().expect("one report per target"),
-            Err(report) => report,
+            Ok(target) => {
+                let report = scanned.next().expect("one report per target");
+                (Some(target), report)
+            }
+            Err(report) => (None, report),
         })
-        .collect())
+        .collect();
+
+    // Whoever is asked is asked when the scans are over, about one site at
+    // a time, so that no question comes in the middle of another.
+    if cli.clearance {
+        let mut input = io::stdin().lock();
+        let mut output = io::stderr();
+        for (target, report) in &mut reports {
+            if let Some(target) = target {
+                pass_challenge(&scanner, target, report, &mut input, &mut output)
+                    .await
+                    .context("cannot ask at the terminal")?;
+            }
+        }
+    }
+    Ok(reports.into_iter().map(|(_, report)| report).collect())
+}
+
+/// When what answered for `target` was a challenge that only a browser gets
+/// past, asks whoever is at the terminal for the clearance that a browser
+/// of theirs got by getting past it, and scans the target again with that.
+/// `report` becomes the report of that scan.
+///
+/// A clearance that the site does not take can be given again, in case it
+/// was the wrong one. A site that is left alone keeps the report it has.
+async fn pass_challenge(
+    scanner: &Scanner,
+    target: &Target,
+    report: &mut Report,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> io::Result<()> {
+    for _ in 0..MAX_CLEARANCES {
+        if !report.challenged {
+            break;
+        }
+        // Where the page was challenged, which a redirect may have led to.
+        let Some(challenged) = report
+            .final_url
+            .as_deref()
+            .and_then(|url| Url::parse(url).ok())
+        else {
+            break;
+        };
+        let Some(clearance) = clearance::ask(&report.target, &challenged, input, output)? else {
+            break;
+        };
+        writeln!(output, "  asking again with it")?;
+        let cleared = scanner.scan_cleared(target, &clearance).await;
+        if let Some(error) = &cleared.error {
+            writeln!(
+                output,
+                "  the scan with it failed ({}), so the report stays as it was",
+                text::clean(error)
+            )?;
+            break;
+        }
+        match cleared.challenged {
+            true => writeln!(
+                output,
+                "  Cloudflare answered with a challenge again: a clearance holds only from \
+                 the address and with the User-Agent of the browser that got it"
+            )?,
+            false => writeln!(output, "  the site let the scan through")?,
+        }
+        *report = cleared;
+    }
+    Ok(())
 }
 
 /// What to scan, in the order asked for. An unusable target given on the
@@ -531,6 +618,183 @@ mod tests {
     fn scripts_and_the_guard_can_be_turned_off() {
         let cli = parse(&["site.test", "--no-scripts", "--allow-private"]).unwrap();
         assert!(cli.no_scripts && cli.allow_private);
+    }
+
+    #[test]
+    fn asking_for_a_clearance_goes_with_a_scan_only() {
+        assert!(!parse(&["site.test"]).unwrap().clearance);
+        assert!(parse(&["site.test", "--clearance"]).unwrap().clearance);
+        // A replay makes no request that a clearance could go with.
+        assert!(parse(&["--replay", "kept", "--clearance"]).is_err());
+    }
+
+    /// A site behind a challenge that lets in whoever shows the cookie
+    /// `cf_clearance=good` as `Browser/1.0`, and how often it was asked.
+    async fn challenged_site() -> (Target, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = asked.clone();
+        let port = testing::serve(move |request| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let sent = |name: &str| {
+                request.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case(name).then(|| value.trim())
+                })
+            };
+            match (sent("cookie"), sent("user-agent")) {
+                (Some("cf_clearance=good"), Some("Browser/1.0")) => {
+                    testing::response("200 OK", &[("Server", "nginx")], "<p>the site</p>")
+                }
+                _ => testing::response(
+                    "403 Forbidden",
+                    &[("Server", "cloudflare"), ("cf-mitigated", "challenge")],
+                    "<title>Just a moment...</title>",
+                ),
+            }
+        })
+        .await;
+        (testing::target(port, "/"), asked)
+    }
+
+    fn a_scanner() -> Scanner {
+        let fetcher = Fetcher::new(fetch::Options {
+            timeout: Duration::from_secs(5),
+            user_agent: "zss-test".into(),
+            insecure: false,
+            scripts: true,
+            allow_private: false,
+            follow_apis: None,
+            deep: false,
+            dns: false,
+        })
+        .unwrap();
+        Scanner::new(
+            fetcher,
+            Rules::built_in(),
+            None,
+            scan::Options {
+                retries: 0,
+                min_confidence: 50,
+            },
+        )
+    }
+
+    fn found(report: &Report) -> Vec<&str> {
+        report
+            .technologies
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect()
+    }
+
+    /// Scans a challenged site, and then lets whoever types `typed` get it
+    /// past the challenge. The report, what was shown at the terminal, and
+    /// how many requests the site got after the first scan.
+    async fn paused(typed: &str) -> (Report, String, usize) {
+        use std::sync::atomic::Ordering;
+        let (target, asked) = challenged_site().await;
+        let scanner = a_scanner();
+        let mut report = scanner.scan(&target).await;
+        assert!(report.challenged);
+        assert_eq!(found(&report), ["Cloudflare"]);
+        let before = asked.load(Ordering::SeqCst);
+
+        let mut shown = Vec::new();
+        pass_challenge(
+            &scanner,
+            &target,
+            &mut report,
+            &mut typed.as_bytes(),
+            &mut shown,
+        )
+        .await
+        .unwrap();
+        let requests = asked.load(Ordering::SeqCst) - before;
+        (report, String::from_utf8(shown).unwrap(), requests)
+    }
+
+    #[tokio::test]
+    async fn a_site_behind_a_challenge_is_scanned_once_someone_got_past_it() {
+        let (report, shown, requests) = paused("cf_clearance=good\nBrowser/1.0\n").await;
+
+        assert!(!report.challenged);
+        assert_eq!(report.status, Some(200));
+        assert_eq!(found(&report), ["nginx"]);
+        assert_eq!(
+            report.notes,
+            [
+                "the site let the scan through on the clearance that a browser got by getting \
+                 past Cloudflare's challenge"
+            ]
+        );
+        assert_eq!(requests, 1);
+        assert!(
+            shown.ends_with("  asking again with it\n  the site let the scan through\n"),
+            "{shown}"
+        );
+        // Nothing that was typed is shown again.
+        assert!(!shown.contains("good"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn a_site_that_is_left_alone_keeps_the_report_it_has() {
+        for typed in ["\n", ""] {
+            let (report, shown, requests) = paused(typed).await;
+            assert!(report.challenged);
+            assert_eq!(found(&report), ["Cloudflare"]);
+            assert_eq!(requests, 0, "{typed:?}");
+            assert!(!shown.contains("asking again"), "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_clearance_that_is_not_taken_can_be_given_again() {
+        // The wrong browser first, then the right one.
+        let (report, shown, requests) = paused("good\nOther/2.0\ngood\nBrowser/1.0\n").await;
+        assert!(!report.challenged);
+        assert_eq!(found(&report), ["nginx"]);
+        assert_eq!(requests, 2);
+        assert!(
+            shown.contains("  Cloudflare answered with a challenge again"),
+            "{shown}"
+        );
+
+        // And not without end: the report then says what became of it.
+        let (report, shown, requests) = paused(&"stale\nBrowser/1.0\n".repeat(5)).await;
+        assert!(report.challenged);
+        assert_eq!(requests, MAX_CLEARANCES);
+        assert_eq!(
+            shown.matches("asking again with it").count(),
+            MAX_CLEARANCES
+        );
+        assert!(
+            report.notes[0].starts_with("Cloudflare answered 403 Forbidden with a challenge again"),
+            "{:?}",
+            report.notes
+        );
+    }
+
+    #[tokio::test]
+    async fn a_site_that_was_not_challenged_is_not_asked_about() {
+        let port = testing::serve(|_| testing::response("403 Forbidden", &[], "no")).await;
+        let target = testing::target(port, "/");
+        let scanner = a_scanner();
+        let mut report = scanner.scan(&target).await;
+        let mut shown = Vec::new();
+
+        pass_challenge(
+            &scanner,
+            &target,
+            &mut report,
+            &mut "good\nBrowser/1.0\n".as_bytes(),
+            &mut shown,
+        )
+        .await
+        .unwrap();
+
+        assert!(shown.is_empty());
+        assert_eq!(report.status, Some(403));
     }
 
     #[test]
